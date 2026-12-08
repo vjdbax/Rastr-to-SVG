@@ -1,7 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, Scissors, Sparkles, Trash2 } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Pipette,
+  RotateCcw,
+  Scissors,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { countLayerNodes, documentToSvgString } from '../vector/geometry';
-import type { SelectionState, VectorDocument } from '../vector/types';
+import type {
+  EyedropperMode,
+  PaletteColorEntry,
+  SelectionState,
+  VectorDocument,
+} from '../vector/types';
 
 interface RightInspectorProps {
   doc: VectorDocument | null;
@@ -33,6 +47,15 @@ interface RightInspectorProps {
     subpathIndex: number,
     pointIndex: number
   ) => void;
+  isEyedropperActive: boolean;
+  eyedropperMode: EyedropperMode;
+  onChangeEyedropperMode: (mode: EyedropperMode) => void;
+  onExitEyedropper: () => void;
+  paletteColors: PaletteColorEntry[];
+  isCustomPalette: boolean;
+  onChangeLocalSensitivity: (hex: string, sensitivity: number) => void;
+  onDeletePaletteColor: (hex: string) => void;
+  onResetAutoPalette: () => void;
 }
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
@@ -44,6 +67,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onMoveAnchorNumeric,
   onTogglePointType,
   onDeletePoint,
+  isEyedropperActive,
+  eyedropperMode,
+  onChangeEyedropperMode,
+  onExitEyedropper,
+  paletteColors,
+  isCustomPalette,
+  onChangeLocalSensitivity,
+  onDeletePaletteColor,
+  onResetAutoPalette,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -89,6 +121,134 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
   return (
     <aside className="w-full lg:w-[272px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 bg-[#14171D] flex flex-col min-h-0 overflow-y-auto divide-y divide-white/8">
+      {/* Vector Palette (activates in Eyedropper mode) */}
+      {isEyedropperActive && (
+        <section
+          className="p-4 space-y-3 bg-emerald-950/15"
+          data-testid="right-vector-palette"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+              <Pipette className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>Палитра вектора ({paletteColors.length})</span>
+            </h2>
+            <div className="flex items-center gap-1">
+              {isCustomPalette && (
+                <button
+                  type="button"
+                  onClick={onResetAutoPalette}
+                  title="Вернуться к автоматическому определению цветов"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] rounded bg-white/8 text-slate-200 hover:text-white cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Авто</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onExitEyedropper}
+                aria-label="Закрыть режим пипетки"
+                title="Выйти из режима пипетки (Esc)"
+                className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Действие пипетки"
+            className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0E1014] border border-white/10"
+          >
+            <button
+              type="button"
+              aria-pressed={eyedropperMode === 'add'}
+              onClick={() => onChangeEyedropperMode('add')}
+              className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                eyedropperMode === 'add'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              + Добавить цвет
+            </button>
+            <button
+              type="button"
+              aria-pressed={eyedropperMode === 'remove'}
+              onClick={() => onChangeEyedropperMode('remove')}
+              className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                eyedropperMode === 'remove'
+                  ? 'bg-rose-600 text-white'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              − Удалить цвет
+            </button>
+          </div>
+
+          <p className="text-[11px] text-slate-400 leading-snug">
+            {eyedropperMode === 'add'
+              ? 'Кликните по фото или контуру, чтобы добавить цвет в палитру вектора.'
+              : 'Кликните по цвету на холсте или в списке, чтобы удалить его из палитры.'}
+          </p>
+
+          {paletteColors.length > 0 ? (
+            <div className="space-y-1.5">
+              {paletteColors.map((entry) => (
+                <div
+                  key={entry.hex}
+                  className="p-2 rounded-md bg-[#0E1014] border border-white/8 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-4 h-4 rounded border border-white/20 shrink-0"
+                        style={{ backgroundColor: entry.hex }}
+                      />
+                      <span className="font-mono text-[11px] text-slate-200 tabular-nums">
+                        {entry.hex}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        {entry.sensitivity}%
+                      </span>
+                      <button
+                        type="button"
+                        disabled={paletteColors.length <= 1}
+                        onClick={() => onDeletePaletteColor(entry.hex)}
+                        aria-label={`Удалить цвет ${entry.hex}`}
+                        title="Удалить цвет из вектора"
+                        className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={2}
+                    aria-label={`Чувствительность цвета ${entry.hex}`}
+                    value={entry.sensitivity}
+                    onChange={(e) =>
+                      onChangeLocalSensitivity(entry.hex, Number(e.target.value))
+                    }
+                    className="w-full studio-slider"
+                  />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-500">
+              Палитра появится после векторизации изображения.
+            </p>
+          )}
+        </section>
+      )}
+
       {/* Node Inspector (when an anchor point is selected) */}
       {selectedLayer && selectedPath && selectedPoint && selection.subpathIndex !== null && selection.pointIndex !== null && (
         <section className="p-4 space-y-3" data-testid="node-inspector">
@@ -326,7 +486,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </button>
           </div>
         </section>
-      ) : (
+      ) : !isEyedropperActive ? (
         <section className="p-4 space-y-2">
           <h2 className="text-xs font-semibold text-white">Редактирование контуров</h2>
           <p className="text-xs text-slate-400 leading-relaxed">
@@ -336,7 +496,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             В режиме «Узлы» клик по линии контура добавляет новую точку, а двойной клик по точке переключает тип (гладкий / угол).
           </p>
         </section>
-      )}
+      ) : null}
 
       {/* Document Metrics */}
       {doc && (

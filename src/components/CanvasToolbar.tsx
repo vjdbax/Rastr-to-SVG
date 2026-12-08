@@ -144,8 +144,8 @@ export const CanvasToolbar: React.FC<CanvasToolbarProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onChangeTool('eyedropper')}
-            title="Пипетка: добавить цвет с оригинала или удалить из вектора (I)"
+            onClick={() => onChangeTool(tool === 'eyedropper' ? 'select' : 'eyedropper')}
+            title="Пипетка: открыть палитру вектора, добавить или удалить цвета (I)"
             aria-label="Пипетка"
             aria-pressed={tool === 'eyedropper'}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${

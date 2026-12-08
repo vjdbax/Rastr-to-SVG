@@ -9,7 +9,6 @@ import {
   Lock,
   Pipette,
   RefreshCw,
-  RotateCcw,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -51,8 +50,7 @@ interface LeftSidebarProps {
   onChangeSettings: (next: TraceSettings) => void;
   onChangeGlobalSensitivity: (sensitivity: number) => void;
   onChangeLocalSensitivity: (hex: string, sensitivity: number) => void;
-  onDeletePaletteColor: (hex: string) => void;
-  onResetAutoPalette: () => void;
+  isEyedropperActive: boolean;
   onActivateEyedropper: (mode: EyedropperMode) => void;
   onDetectColorsNow: () => void;
   onApplyPreset: (presetId: TracePresetId) => void;
@@ -129,8 +127,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onChangeSettings,
   onChangeGlobalSensitivity,
   onChangeLocalSensitivity,
-  onDeletePaletteColor,
-  onResetAutoPalette,
+  isEyedropperActive,
   onActivateEyedropper,
   onDetectColorsNow,
   onApplyPreset,
@@ -814,85 +811,26 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               </div>
             )}
 
-            {/* Active Vector Palette + Local Color Sensitivity + Eyedropper */}
-            <div className="pt-1 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-300">
-                  Палитра вектора ({paletteColors.length})
+            {/* Trigger to open Vector Palette in Right Panel via Eyedropper mode */}
+            <div className="pt-1">
+              <button
+                type="button"
+                aria-pressed={isEyedropperActive}
+                onClick={() => onActivateEyedropper('add')}
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs rounded-md border transition-colors cursor-pointer ${
+                  isEyedropperActive
+                    ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200'
+                    : 'bg-[#0E1014] border-white/10 text-slate-200 hover:border-emerald-500/45 hover:text-white'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Pipette className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Палитра вектора ({paletteColors.length})</span>
                 </span>
-                <div className="flex items-center gap-1.5">
-                  {settings.customPalette && (
-                    <button
-                      type="button"
-                      onClick={onResetAutoPalette}
-                      title="Вернуться к автоматическому определению цветов"
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] rounded bg-white/6 text-slate-300 hover:text-white cursor-pointer"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Авто</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onActivateEyedropper('add')}
-                    title="Взять цвет с оригинала пипеткой"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 cursor-pointer"
-                  >
-                    <Pipette className="w-3 h-3" />
-                    <span>Пипетка</span>
-                  </button>
-                </div>
-              </div>
-
-              {paletteColors.length > 0 && (
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                  {paletteColors.map((entry) => (
-                    <div
-                      key={entry.hex}
-                      className="p-2 rounded-md bg-[#0E1014] border border-white/8 space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="w-4 h-4 rounded border border-white/20 shrink-0"
-                            style={{ backgroundColor: entry.hex }}
-                          />
-                          <span className="font-mono text-[11px] text-slate-200 tabular-nums">
-                            {entry.hex}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                            {entry.sensitivity}%
-                          </span>
-                          <button
-                            type="button"
-                            disabled={paletteColors.length <= 1}
-                            onClick={() => onDeletePaletteColor(entry.hex)}
-                            aria-label={`Удалить цвет ${entry.hex}`}
-                            title="Удалить цвет из вектора"
-                            className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={2}
-                        aria-label={`Чувствительность цвета ${entry.hex}`}
-                        value={entry.sensitivity}
-                        onChange={(e) =>
-                          onChangeLocalSensitivity(entry.hex, Number(e.target.value))
-                        }
-                        className="w-full studio-slider"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
+                <span className="text-[11px] text-emerald-300">
+                  {isEyedropperActive ? 'Активна →' : 'Пипетка →'}
+                </span>
+              </button>
             </div>
           </div>
 

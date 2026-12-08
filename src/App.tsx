@@ -435,6 +435,7 @@ export default function App() {
       else if (e.code === 'KeyA') setTool('node');
       else if (e.code === 'KeyI') setTool('eyedropper');
       else if (e.code === 'KeyH') setTool('pan');
+      else if (e.code === 'Escape' && tool === 'eyedropper') setTool('select');
       else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (
           tool === 'node' &&
@@ -824,11 +825,10 @@ export default function App() {
           onChangeSettings={setSettings}
           onChangeGlobalSensitivity={handleChangeGlobalSensitivity}
           onChangeLocalSensitivity={handleChangeLocalSensitivity}
-          onDeletePaletteColor={handleDeletePaletteColor}
-          onResetAutoPalette={handleResetAutoPalette}
+          isEyedropperActive={tool === 'eyedropper'}
           onActivateEyedropper={(mode) => {
             setEyedropperMode(mode);
-            setTool('eyedropper');
+            setTool((prev) => (prev === 'eyedropper' ? 'select' : 'eyedropper'));
           }}
           onDetectColorsNow={handleDetectColorsNow}
           onApplyPreset={handleApplyPreset}
@@ -909,6 +909,15 @@ export default function App() {
             commitDocChange((d) => deleteAnchorPoint(d, layerId, pathId, subIdx, ptIdx));
             setSelection((s) => ({ ...s, pointIndex: null }));
           }}
+          isEyedropperActive={tool === 'eyedropper'}
+          eyedropperMode={eyedropperMode}
+          onChangeEyedropperMode={setEyedropperMode}
+          onExitEyedropper={() => setTool('select')}
+          paletteColors={activePalette}
+          isCustomPalette={Boolean(settings.customPalette)}
+          onChangeLocalSensitivity={handleChangeLocalSensitivity}
+          onDeletePaletteColor={handleDeletePaletteColor}
+          onResetAutoPalette={handleResetAutoPalette}
         />
       </div>
 
