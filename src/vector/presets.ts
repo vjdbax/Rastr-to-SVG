@@ -1,0 +1,126 @@
+import type { SampleAsset, TracePresetId, TraceSettings } from './types';
+
+export const DEFAULT_TRACE_SETTINGS: TraceSettings = {
+  autoColorCount: true,
+  colorCount: 5,
+  globalColorSensitivity: 55,
+  customPalette: null,
+  curveMode: 'auto',
+  smoothing: 60,
+  detailThreshold: 12,
+  simplifyTolerance: 1.0,
+  cornerAngle: 55,
+  ignoreBackground: true,
+  despeckle: true,
+  maxTraceDimension: 480,
+  contourMode: 'fill',
+  contourStrokeWidth: 2,
+  contourStrokeColor: '#0F172A',
+  imageOutlineEnabled: false,
+  imageOutlineOffset: 10,
+  imageOutlineWidth: 3,
+  imageOutlineColor: '#3B82F6',
+};
+
+export const TRACE_PRESETS: Record<
+  TracePresetId,
+  { label: string; settings: Partial<TraceSettings> }
+> = {
+  logo: {
+    label: 'Логотип',
+    settings: {
+      autoColorCount: false,
+      colorCount: 4,
+      globalColorSensitivity: 50,
+      customPalette: null,
+      curveMode: 'smooth',
+      smoothing: 68,
+      detailThreshold: 14,
+      simplifyTolerance: 1.1,
+      cornerAngle: 52,
+      ignoreBackground: true,
+      despeckle: true,
+    },
+  },
+  illustration: {
+    label: 'Иллюстрация',
+    settings: {
+      autoColorCount: false,
+      colorCount: 8,
+      globalColorSensitivity: 62,
+      customPalette: null,
+      curveMode: 'auto',
+      smoothing: 58,
+      detailThreshold: 10,
+      simplifyTolerance: 0.9,
+      cornerAngle: 55,
+      ignoreBackground: true,
+      despeckle: true,
+    },
+  },
+  photo: {
+    label: 'Фото (детально)',
+    settings: {
+      autoColorCount: false,
+      colorCount: 12,
+      globalColorSensitivity: 72,
+      customPalette: null,
+      curveMode: 'tight',
+      smoothing: 45,
+      detailThreshold: 6,
+      simplifyTolerance: 0.7,
+      cornerAngle: 65,
+      ignoreBackground: false,
+      despeckle: true,
+    },
+  },
+  silhouette: {
+    label: 'Силуэт',
+    settings: {
+      autoColorCount: false,
+      colorCount: 2,
+      globalColorSensitivity: 35,
+      customPalette: null,
+      curveMode: 'smooth',
+      smoothing: 74,
+      detailThreshold: 18,
+      simplifyTolerance: 1.3,
+      cornerAngle: 50,
+      ignoreBackground: true,
+      despeckle: true,
+    },
+  },
+};
+
+export const SAMPLE_ASSETS: SampleAsset[] = [
+  {
+    id: 'panther',
+    label: 'Пантера (монохром)',
+    src: '/assets/aistudio/panter_d71ef325.jpg',
+    defaultSettings: {
+      autoColorCount: true,
+      curveMode: 'auto',
+      smoothing: 68,
+      detailThreshold: 10,
+      simplifyTolerance: 1.0,
+      cornerAngle: 52,
+      ignoreBackground: true,
+      despeckle: true,
+    },
+  },
+  {
+    id: 'graffiti',
+    label: 'Граффити (слои)',
+    src: '/assets/aistudio/Generated_Image_December_07__2026_-_5_25PM_db9f00f0.png',
+    defaultSettings: {
+      autoColorCount: true,
+      curveMode: 'auto',
+      smoothing: 58,
+      detailThreshold: 10,
+      simplifyTolerance: 0.9,
+      cornerAngle: 52,
+      ignoreBackground: true,
+      despeckle: true,
+    },
+  },
+];

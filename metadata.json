@@ -1,0 +1,6 @@
+{
+  "name": "VektorLab",
+  "description": "Студия векторизации растровых изображений в многослойный SVG с редактором кривых Безье и контуров.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
