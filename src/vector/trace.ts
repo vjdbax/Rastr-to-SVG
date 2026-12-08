@@ -11,7 +11,14 @@ import {
   smoothOpenPolylineChaikin,
   type CurveFitOptions,
 } from './geometry';
-import { estimateOptimalColorCount, quantizeImageData, type QuantizedResult } from './quantize';
+import { preprocessRasterForTracing } from './preprocess';
+import {
+  estimateOptimalColorCount,
+  hexToRgb,
+  quantizeImageData,
+  type QuantizedResult,
+} from './quantize';
+import { extractThinDetailStrokes, type ExtractedThinStroke } from './thinDetails';
 import type {
   AnchorPoint,
   Point2D,
@@ -843,7 +850,7 @@ export function extractPlanarRegionBezierLoops(
   }
 
   // Smooth pass-through T-junction vertices where two regions share a smooth continuing border
-  if (curveOptions.curveMode !== 'poly' && curveOptions.smoothing > 0 && rawOpenArcs.length > 0) {
+  if (curveOptions.curveMode !== 'poly' && rawOpenArcs.length > 0) {
     interface VertexArcRef {
       arc: RawOpenArcRecord;
       atStart: boolean;
@@ -870,6 +877,7 @@ export function extractPlanarRegionBezierLoops(
       // Keep canvas-border junctions pinned to image boundaries
       if (vx <= 0 || vx >= width || vy <= 0 || vy >= height) continue;
 
+      const tSampleDist = 2.5 * Math.max(1, curveOptions.scaleFactor ?? 1);
       let bestPair: {
         inRef: VertexArcRef;
         outRef: VertexArcRef;
@@ -895,8 +903,8 @@ export function extractPlanarRegionBezierLoops(
             rightAwayA === leftAwayB || leftAwayA === rightAwayB;
           if (!sameContinuousSide) continue;
 
-          const sA = samplePointAlongOpenArc(rA.arc.rawPts, rA.atStart, 2.5);
-          const sB = samplePointAlongOpenArc(rB.arc.rawPts, rB.atStart, 2.5);
+          const sA = samplePointAlongOpenArc(rA.arc.rawPts, rA.atStart, tSampleDist);
+          const sB = samplePointAlongOpenArc(rB.arc.rawPts, rB.atStart, tSampleDist);
           if (sA.reachedDist < 0.9 || sB.reachedDist < 0.9) continue;
 
           const uxA = (vx - sA.pt.x) / Math.max(1e-6, Math.hypot(vx - sA.pt.x, vy - sA.pt.y));
@@ -951,12 +959,13 @@ export function extractPlanarRegionBezierLoops(
 
       let vCur: Point2D = { x: vx, y: vy };
 
-      // 2 passes of joint 1D smoothing across [p2In, p1In, v, p1Out, p2Out]
-      // eliminates 1px staircase steps on BOTH sides of the T-junction seam
+      // 2-3 passes of joint 1D smoothing across [p2In, p1In, v, p1Out, p2Out]
+      // eliminates staircase steps on BOTH sides of the T-junction seam
+      const smoothPasses = (curveOptions.scaleFactor ?? 1) > 1 ? 3 : 2;
       if (p1In && p1Out) {
         let n1In: Point2D = { x: p1In.x, y: p1In.y };
         let n1Out: Point2D = { x: p1Out.x, y: p1Out.y };
-        for (let pass = 0; pass < 2; pass++) {
+        for (let pass = 0; pass < smoothPasses; pass++) {
           const nextIn: Point2D = p2In
             ? {
                 x: 0.25 * p2In.x + 0.5 * n1In.x + 0.25 * vCur.x,
@@ -996,8 +1005,8 @@ export function extractPlanarRegionBezierLoops(
         y: Math.round(vCur.y * 100) / 100,
       };
 
-      const sIn = samplePointAlongOpenArc(inPts, bestPair.inRef.atStart, 2.5);
-      const sOut = samplePointAlongOpenArc(outPts, bestPair.outRef.atStart, 2.5);
+      const sIn = samplePointAlongOpenArc(inPts, bestPair.inRef.atStart, tSampleDist);
+      const sOut = samplePointAlongOpenArc(outPts, bestPair.outRef.atStart, tSampleDist);
       const tx = sOut.pt.x - sIn.pt.x;
       const ty = sOut.pt.y - sIn.pt.y;
       const tLen = Math.hypot(tx, ty);
@@ -1509,12 +1518,134 @@ function dissolveSmallLabelComponents(
   return out;
 }
 
+/**
+ * Hierarchical Stacking Topology ("Наложение / Подложка"):
+ * Orders layers darkest/largest underlay -> lightest/smallest highlights on top.
+ * Lower layers smoothly cover underneath touching/enclosed higher-rank layers (no interior
+ * seam cuts), while naturally preserving holes wherever a darker lower-rank feature
+ * (like a pupil inside a white eye) sits inside an upper layer.
+ */
+function extractStackedRegionBezierLoops(
+  cleanedLabels: Int16Array,
+  width: number,
+  height: number,
+  orderedClusters: number[],
+  curveOptions: CurveFitOptions
+): Map<number, AnchorPoint[][]> {
+  const total = width * height;
+  const maxLabel = Math.max(0, ...orderedClusters) + 1;
+  const rankOfLabel = new Int16Array(maxLabel).fill(-1);
+  for (let r = 0; r < orderedClusters.length; r++) {
+    rankOfLabel[orderedClusters[r]] = r;
+  }
+
+  const rankGrid = new Int16Array(total);
+  for (let i = 0; i < total; i++) {
+    const l = cleanedLabels[i];
+    rankGrid[i] = l >= 0 && l < maxLabel ? rankOfLabel[l] : -1;
+  }
+
+  const result = new Map<number, AnchorPoint[][]>();
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  const compIndices: number[] = [];
+
+  for (let r = 0; r < orderedClusters.length; r++) {
+    const clusterIdx = orderedClusters[r];
+    const mask = new Uint8Array(total);
+    let anySet = false;
+
+    if (r === orderedClusters.length - 1) {
+      for (let i = 0; i < total; i++) {
+        if (rankGrid[i] === r) {
+          mask[i] = 1;
+          anySet = true;
+        }
+      }
+    } else {
+      visited.fill(0);
+      for (let start = 0; start < total; start++) {
+        if (visited[start] || rankGrid[start] < r) continue;
+
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+        compIndices.length = 0;
+        let touchesSelfRank = rankGrid[start] === r;
+
+        while (head < tail) {
+          const idx = queue[head++];
+          compIndices.push(idx);
+          if (rankGrid[idx] === r) touchesSelfRank = true;
+
+          const x = idx % width;
+          const y = (idx - x) / width;
+
+          if (x > 0) {
+            const nb = idx - 1;
+            if (!visited[nb] && rankGrid[nb] >= r) {
+              visited[nb] = 1;
+              queue[tail++] = nb;
+            }
+          }
+          if (x + 1 < width) {
+            const nb = idx + 1;
+            if (!visited[nb] && rankGrid[nb] >= r) {
+              visited[nb] = 1;
+              queue[tail++] = nb;
+            }
+          }
+          if (y > 0) {
+            const nb = idx - width;
+            if (!visited[nb] && rankGrid[nb] >= r) {
+              visited[nb] = 1;
+              queue[tail++] = nb;
+            }
+          }
+          if (y + 1 < height) {
+            const nb = idx + width;
+            if (!visited[nb] && rankGrid[nb] >= r) {
+              visited[nb] = 1;
+              queue[tail++] = nb;
+            }
+          }
+        }
+
+        // Only fill connected union components anchored to at least 1 pixel of this cluster
+        // (avoids painting duplicate silhouettes underneath completely separate islands)
+        if (touchesSelfRank) {
+          for (let k = 0; k < compIndices.length; k++) {
+            mask[compIndices[k]] = 1;
+          }
+          anySet = true;
+        }
+      }
+    }
+
+    if (!anySet) continue;
+
+    const polyLoops = extractClosedLoopsFromMask(mask, width, height);
+    if (polyLoops.length === 0) continue;
+
+    const anchorLoops = polyLoops
+      .map((pts) => fitClosedLoopToBezierAnchors(pts, curveOptions, false))
+      .filter((a) => a.length >= 2);
+    if (anchorLoops.length > 0) {
+      result.set(clusterIdx, anchorLoops);
+    }
+  }
+
+  return result;
+}
+
 export function traceQuantizedToDocument(
   quantized: QuantizedResult,
   outputWidth: number,
   outputHeight: number,
   settings: TraceSettings,
-  documentName = 'Векторный макет'
+  documentName = 'Векторный макет',
+  scaleFactor = 1
 ): VectorDocument {
   const {
     width,
@@ -1527,22 +1658,39 @@ export function traceQuantizedToDocument(
   } = quantized;
   const scaleX = outputWidth / width;
   const scaleY = outputHeight / height;
+  const areaScale = scaleFactor * scaleFactor;
   const hasOuterMask = outerBackgroundMask !== null && outerBackgroundMask !== undefined;
 
-  const clusterIndices = palette
+  const baseClusters = palette
     .map((_, idx) => idx)
     .filter((idx) =>
       hasOuterMask
         ? pixelCounts[idx] > 0
         : idx !== backgroundClusterIndex && pixelCounts[idx] > 0
-    )
-    .sort((a, b) => pixelCounts[b] - pixelCounts[a]);
+    );
+
+  const topologyMode = settings.topologyMode ?? 'cutout';
+  const luminanceOf = (idx: number) => {
+    const { r, g, b } = hexToRgb(palette[idx]);
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  };
+
+  // In stacking mode, render darkest/largest underlay first -> brightest highlights on top
+  const clusterIndices =
+    topologyMode === 'stacking'
+      ? [...baseClusters].sort((a, b) => {
+          const lumDiff = luminanceOf(a) - luminanceOf(b);
+          if (Math.abs(lumDiff) > 14) return lumDiff;
+          return pixelCounts[b] - pixelCounts[a];
+        })
+      : [...baseClusters].sort((a, b) => pixelCounts[b] - pixelCounts[a]);
 
   const curveOptions: CurveFitOptions = {
     curveMode: settings.curveMode ?? 'auto',
     smoothing: settings.smoothing,
     simplifyTolerance: settings.simplifyTolerance,
     cornerAngle: settings.cornerAngle,
+    scaleFactor,
   };
 
   const maskedLabels = new Int16Array(labels);
@@ -1560,36 +1708,72 @@ export function traceQuantizedToDocument(
     }
   }
 
+  // Hybrid Thin-Detail Pass: extract elongated thin whiskers/hair highlights as crisp Bezier strokes
+  // BEFORE small-detail dissolution wipes them out!
+  let thinStrokesByCluster = new Map<number, ExtractedThinStroke[]>();
+  let labelsAfterThin: Int16Array = maskedLabels;
+  if (settings.thinDetailStrokes !== false) {
+    const thinRes = extractThinDetailStrokes(
+      maskedLabels,
+      width,
+      height,
+      palette,
+      scaleFactor,
+      settings.detailThreshold,
+      curveOptions,
+      settings.thinDetailSensitivity ?? 60
+    );
+    labelsAfterThin = thinRes.cleanedLabels;
+    for (const s of thinRes.strokes) {
+      let arr = thinStrokesByCluster.get(s.clusterIdx);
+      if (!arr) {
+        arr = [];
+        thinStrokesByCluster.set(s.clusterIdx, arr);
+      }
+      arr.push(s);
+    }
+  }
+
   const minIslandPixels =
     curveOptions.curveMode === 'poly'
-      ? Math.max(2, Math.floor(settings.detailThreshold * 0.35))
-      : Math.max(3, Math.floor(settings.detailThreshold * 0.65));
+      ? Math.max(2, Math.floor(settings.detailThreshold * 0.35 * areaScale))
+      : Math.max(3, Math.floor(settings.detailThreshold * 0.65 * areaScale));
   const cleanedLabels = dissolveSmallLabelComponents(
-    maskedLabels,
+    labelsAfterThin,
     width,
     height,
     minIslandPixels
   );
 
-  // Shared-boundary planar Bezier tracing: adjacent color regions share identical Cubic Beziers
-  const regionLoops = extractPlanarRegionBezierLoops(
-    cleanedLabels,
-    width,
-    height,
-    backgroundClusterIndex,
-    curveOptions,
-    outerBackgroundMask
-  );
+  const regionLoops =
+    topologyMode === 'stacking'
+      ? extractStackedRegionBezierLoops(
+          cleanedLabels,
+          width,
+          height,
+          clusterIndices,
+          curveOptions
+        )
+      : extractPlanarRegionBezierLoops(
+          cleanedLabels,
+          width,
+          height,
+          backgroundClusterIndex,
+          curveOptions,
+          outerBackgroundMask
+        );
 
+  const scaledMinArea = settings.detailThreshold * areaScale;
   const layers: VectorLayer[] = [];
   let layerCounter = 1;
 
   for (const clusterIdx of clusterIndices) {
-    const rawLoops = regionLoops.get(clusterIdx);
-    if (!rawLoops || rawLoops.length === 0) continue;
+    const rawLoops = regionLoops.get(clusterIdx) ?? [];
+    const groups =
+      rawLoops.length > 0 ? buildAnchorContourHierarchy(rawLoops, scaledMinArea) : [];
+    const thinStrokes = thinStrokesByCluster.get(clusterIdx) ?? [];
 
-    const groups = buildAnchorContourHierarchy(rawLoops, settings.detailThreshold);
-    if (groups.length === 0) continue;
+    if (groups.length === 0 && thinStrokes.length === 0) continue;
 
     const colorHex = palette[clusterIdx];
     const paths: VectorPath[] = [];
@@ -1602,7 +1786,7 @@ export function traceQuantizedToDocument(
       }));
 
       const autoSeamStroke =
-        settings.smoothing > 0
+        topologyMode === 'cutout' && curveOptions.curveMode !== 'poly'
           ? Math.round(
               Math.max(0.35, Math.min(0.9, Math.max(outputWidth, outputHeight) / 1000)) *
                 100
@@ -1631,6 +1815,32 @@ export function traceQuantizedToDocument(
         fill: resolvedFill,
         stroke: resolvedStroke,
         strokeWidth: resolvedStrokeWidth,
+        opacity: 1,
+      });
+    });
+
+    // Emit hybrid thin-detail strokes (whiskers, fine lines) on their matching color layer
+    thinStrokes.forEach((strokeItem, sIdx) => {
+      const outStrokeWidth =
+        Math.round(strokeItem.strokeWidthTracePx * ((scaleX + scaleY) * 0.5) * 100) / 100;
+      const resolvedStrokeColor =
+        settings.contourMode !== 'fill' && settings.contourStrokeColor !== 'auto'
+          ? settings.contourStrokeColor
+          : colorHex;
+
+      paths.push({
+        id: `path-thin-${clusterIdx}-${sIdx}`,
+        name: `Тонкий штрих ${sIdx + 1}`,
+        subpaths: [
+          {
+            id: `sub-thin-${clusterIdx}-${sIdx}`,
+            points: scaleAnchors(strokeItem.anchors, scaleX, scaleY),
+            closed: false,
+          },
+        ],
+        fill: 'none',
+        stroke: resolvedStrokeColor,
+        strokeWidth: Math.max(0.6, outStrokeWidth),
         opacity: 1,
       });
     });
@@ -1674,7 +1884,7 @@ export function traceQuantizedToDocument(
       );
       const outlineGroups = buildContourHierarchy(
         outlineLoops,
-        Math.max(8, settings.detailThreshold)
+        Math.max(8, settings.detailThreshold) * areaScale
       );
 
       const outlineCurveOpts: CurveFitOptions = {
@@ -1682,6 +1892,7 @@ export function traceQuantizedToDocument(
         smoothing: Math.max(60, settings.smoothing),
         simplifyTolerance: Math.max(0.8, settings.simplifyTolerance),
         cornerAngle: Math.max(65, settings.cornerAngle),
+        scaleFactor,
       };
 
       const outlinePaths: VectorPath[] = [];
@@ -1744,26 +1955,42 @@ export function traceRgbaToVectorDocument(
   settings: TraceSettings,
   documentName?: string
 ): VectorDocument {
+  const prep = preprocessRasterForTracing(rgba, traceWidth, traceHeight, {
+    bilateralFilter: settings.bilateralFilter ?? true,
+    bilateralStrength: settings.bilateralStrength ?? 55,
+    supersampleFactor: settings.supersampleFactor ?? 2,
+  });
+
   const globalSens = settings.globalColorSensitivity ?? 55;
+  const grayscaleMode = settings.grayscaleMode ?? false;
   const hasCustom =
     Array.isArray(settings.customPalette) && settings.customPalette.length > 0;
   const effectiveColors = hasCustom
     ? settings.customPalette!.length
     : settings.autoColorCount
-      ? estimateOptimalColorCount(rgba, traceWidth, traceHeight, globalSens)
+      ? estimateOptimalColorCount(
+          prep.rgba,
+          prep.width,
+          prep.height,
+          globalSens,
+          grayscaleMode
+        )
       : settings.colorCount;
 
-  const quantized = quantizeImageData(rgba, traceWidth, traceHeight, effectiveColors, {
+  const quantized = quantizeImageData(prep.rgba, prep.width, prep.height, effectiveColors, {
     ignoreBackground: settings.ignoreBackground,
     despeckle: settings.despeckle,
     globalColorSensitivity: globalSens,
+    grayscaleMode,
     customPalette: settings.customPalette,
   });
+
   return traceQuantizedToDocument(
     quantized,
     outputWidth,
     outputHeight,
     settings,
-    documentName
+    documentName,
+    prep.scaleFactor
   );
 }

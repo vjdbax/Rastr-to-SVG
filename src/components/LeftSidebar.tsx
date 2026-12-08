@@ -19,8 +19,10 @@ import type {
   ContourRenderMode,
   CurveFitMode,
   EyedropperMode,
+  LayerTopologyMode,
   PaletteColorEntry,
   SelectionState,
+  SupersampleFactor,
   TracePresetId,
   TraceSettings,
   VectorDocument,
@@ -41,6 +43,7 @@ interface LeftSidebarProps {
     position: 'above' | 'below'
   ) => void;
   onMergeLayerDown: (layerId: string) => void;
+  onMergeLayers: (targetLayerId: string, sourceLayerIds: string[]) => void;
   onDeleteLayer: (layerId: string) => void;
   settings: TraceSettings;
   paletteColors: PaletteColorEntry[];
@@ -66,10 +69,45 @@ const CONTOUR_MODES: { id: ContourRenderMode; label: string }[] = [
 ];
 
 const CURVE_MODES: { id: CurveFitMode; label: string; hint: string }[] = [
-  { id: 'auto', label: 'Адаптивные', hint: 'Кривые Безье на изгибах, острые углы сохраняются' },
-  { id: 'smooth', label: 'Плавные', hint: 'Минимум узлов и максимально мягкие дуги Безье' },
-  { id: 'tight', label: 'Точные', hint: 'Плотное прилегание кривых Безье к мелким деталям' },
-  { id: 'poly', label: 'Ломаная', hint: 'Прямые отрезки без кривых Безье' },
+  {
+    id: 'auto',
+    label: 'Аналитика',
+    hint: 'Распознаёт круговые дуги и острые углы автоматически по допуску',
+  },
+  {
+    id: 'smooth',
+    label: 'Плавные',
+    hint: 'Максимальная плавность длинных дуг и минимум опорных узлов',
+  },
+  {
+    id: 'tight',
+    label: 'Точные',
+    hint: 'Минимальное отклонение от растра на мелких изгибах',
+  },
+  {
+    id: 'poly',
+    label: 'Ломаная',
+    hint: 'Прямые полигональные отрезки без кривых Безье',
+  },
+];
+
+const SUPERSAMPLE_FACTORS: { id: SupersampleFactor; label: string }[] = [
+  { id: 1, label: '1×' },
+  { id: 2, label: '2×' },
+  { id: 4, label: '4×' },
+];
+
+const TOPOLOGY_MODES: { id: LayerTopologyMode; label: string; hint: string }[] = [
+  {
+    id: 'cutout',
+    label: 'Общие границы',
+    hint: 'Стык-в-стык без наложения: чистая мозаика слоёв',
+  },
+  {
+    id: 'stacking',
+    label: 'Наложение',
+    hint: 'Нижние слои служат подложкой, меньше узлов и без зазоров',
+  },
 ];
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
@@ -83,6 +121,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onMoveLayer,
   onReorderLayer,
   onMergeLayerDown,
+  onMergeLayers,
   onDeleteLayer,
   settings,
   paletteColors,
@@ -103,6 +142,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [activeTab, setActiveTab] = useState<'layers' | 'trace'>('layers');
   const [editingLayerId, setEditingLayerId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
+  const [hexDraft, setHexDraft] = useState<{ layerId: string; value: string } | null>(null);
+  const [checkedLayerIds, setCheckedLayerIds] = useState<string[]>([]);
   const [draggedLayerId, setDraggedLayerId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     layerId: string;
@@ -110,8 +151,17 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   } | null>(null);
 
   const orderedLayers = doc ? [...doc.layers].reverse() : [];
+  const validLayerIdSet = new Set(orderedLayers.map((l) => l.id));
+  const activeCheckedIds = checkedLayerIds.filter((id) => validLayerIdSet.has(id));
+  const mergeTargetLayer =
+    activeCheckedIds.length >= 2
+      ? orderedLayers.find((l) => l.id === activeCheckedIds[0]) ?? null
+      : null;
   const activeCurveHint =
     CURVE_MODES.find((c) => c.id === settings.curveMode)?.hint ?? '';
+  const activeBilateralStrength = settings.bilateralFilter
+    ? settings.bilateralStrength
+    : 0;
 
   return (
     <aside className="w-full lg:w-[292px] shrink-0 border-b lg:border-b-0 lg:border-r border-white/10 bg-[#14171D] flex flex-col min-h-0">
@@ -144,7 +194,46 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       </div>
 
       {activeTab === 'layers' ? (
-        <div className="flex-1 overflow-y-auto divide-y divide-white/8">
+        <div className="flex-1 flex flex-col min-h-0">
+          {mergeTargetLayer && (
+            <div
+              data-testid="layers-merge-bar"
+              className="px-3 py-2 bg-blue-600/15 border-b border-blue-500/30 flex items-center justify-between gap-2 shrink-0"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className="w-3.5 h-3.5 rounded border border-white/25 shrink-0"
+                  style={{ backgroundColor: mergeTargetLayer.color }}
+                  title={`Результирующий цвет: ${mergeTargetLayer.color}`}
+                />
+                <span className="text-[11px] font-medium text-slate-200 truncate">
+                  Выбрано: {activeCheckedIds.length}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onMergeLayers(mergeTargetLayer.id, activeCheckedIds);
+                    setCheckedLayerIds([]);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-blue-600 text-white hover:bg-blue-500 cursor-pointer"
+                >
+                  <Combine className="w-3 h-3" />
+                  <span>Объединить</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCheckedLayerIds([])}
+                  className="px-1.5 py-1 text-[11px] rounded text-slate-300 hover:bg-white/10 cursor-pointer"
+                >
+                  Сброс
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto divide-y divide-white/8">
           {!doc || orderedLayers.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-400 leading-relaxed">
               Слои появятся после векторизации изображения. Загрузите фото или выберите образец.
@@ -152,6 +241,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           ) : (
             orderedLayers.map((layer, visualIdx) => {
               const isSelected = selection.layerId === layer.id;
+              const isChecked = activeCheckedIds.includes(layer.id);
               const nodeCount = countLayerNodes(layer);
               const isTop = visualIdx === 0;
               const isBottom = visualIdx === orderedLayers.length - 1;
@@ -222,11 +312,30 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     isSelected ? 'bg-blue-600/12' : 'hover:bg-white/[0.03]'
                   }`}
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {orderedLayers.length >= 2 && (
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        aria-label={`Выбрать слой ${layer.name} для объединения`}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setCheckedLayerIds((prev) =>
+                              prev.includes(layer.id) ? prev : [...prev, layer.id]
+                            );
+                          } else {
+                            setCheckedLayerIds((prev) =>
+                              prev.filter((id) => id !== layer.id)
+                            );
+                          }
+                        }}
+                        className="rounded border-white/20 bg-[#0E1014] text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
+                      />
+                    )}
                     <span
                       title="Перетащите мышкой для изменения порядка слоя"
                       aria-hidden="true"
-                      className="text-slate-600 hover:text-slate-300 cursor-grab active:cursor-grabbing shrink-0 -ml-1"
+                      className="text-slate-600 hover:text-slate-300 cursor-grab active:cursor-grabbing shrink-0"
                     >
                       <GripVertical className="w-3.5 h-3.5" />
                     </span>
@@ -328,6 +437,32 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
                   {isSelected && (
                     <div className="mt-2 pt-2 border-t border-white/6 space-y-2">
+                      {/* Manual HEX color input & quick merge target */}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-300">Цвет</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            maxLength={7}
+                            aria-label={`HEX цвет слоя ${layer.name}`}
+                            value={
+                              hexDraft?.layerId === layer.id
+                                ? hexDraft.value
+                                : layer.color.toUpperCase()
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value.toUpperCase();
+                              setHexDraft({ layerId: layer.id, value: val });
+                              if (/^#[0-9A-F]{6}$/.test(val)) {
+                                onRecolorLayer(layer.id, val);
+                              }
+                            }}
+                            onBlur={() => setHexDraft(null)}
+                            className="w-[74px] bg-[#0E1014] border border-white/15 rounded px-1.5 py-0.5 font-mono text-[11px] text-slate-100 tabular-nums focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+
                       {layer.id !== 'layer-image-outline' && (() => {
                         const paletteEntry = paletteColors.find(
                           (c) => c.hex.toUpperCase() === layer.color.toUpperCase()
@@ -364,6 +499,37 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           </div>
                         );
                       })()}
+
+                      {orderedLayers.length >= 2 && (
+                        <div className="flex items-center gap-1.5">
+                          <label
+                            htmlFor={`merge-target-${layer.id}`}
+                            className="text-[11px] text-slate-400 shrink-0"
+                          >
+                            Слить в:
+                          </label>
+                          <select
+                            id={`merge-target-${layer.id}`}
+                            value=""
+                            onChange={(e) => {
+                              const targetId = e.target.value;
+                              if (targetId) {
+                                onMergeLayers(targetId, [targetId, layer.id]);
+                              }
+                            }}
+                            className="flex-1 min-w-0 bg-[#0E1014] border border-white/12 rounded px-1.5 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-blue-500 cursor-pointer"
+                          >
+                            <option value="">Выберите слой / цвет...</option>
+                            {orderedLayers
+                              .filter((other) => other.id !== layer.id)
+                              .map((other) => (
+                                <option key={other.id} value={other.id}>
+                                  {other.name}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                      )}
 
                       <div className="flex items-center justify-between gap-1">
                         <div className="flex items-center gap-1">
@@ -416,6 +582,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               );
             })
           )}
+          </div>
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
@@ -436,8 +603,131 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             </div>
           </div>
 
-          {/* Palette & Auto Color Detection */}
+          {/* 1. Managed Preprocessing BEFORE Tracing */}
           <div className="border-t border-white/8 pt-4 space-y-3">
+            <div className="text-xs font-medium text-slate-300">
+              Предобработка перед трассировкой
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <label htmlFor="bilateral-strength" className="text-slate-300">
+                  Сглаживание полутонов (Bilateral)
+                </label>
+                <span className="font-mono tabular-nums text-slate-100">
+                  {activeBilateralStrength === 0 ? 'Выкл' : `${activeBilateralStrength}%`}
+                </span>
+              </div>
+              <input
+                id="bilateral-strength"
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={activeBilateralStrength}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onChangeSettings({
+                    ...settings,
+                    bilateralFilter: val > 0,
+                    bilateralStrength: val,
+                  });
+                }}
+                className="w-full studio-slider"
+              />
+              <p className="text-[11px] text-slate-400 leading-snug mt-1">
+                Убирает рваные пятна на градиентах текстуры, сохраняя резкость глаз и границ
+              </p>
+            </div>
+
+            <div className="space-y-2 pt-0.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-slate-300">Апскейл перед трассировкой</span>
+                <div
+                  role="group"
+                  aria-label="Апскейл перед трассировкой"
+                  className="grid grid-cols-3 gap-0.5 p-0.5 rounded-md bg-[#0E1014] border border-white/8"
+                >
+                  {SUPERSAMPLE_FACTORS.map((sf) => (
+                    <button
+                      key={sf.id}
+                      type="button"
+                      aria-pressed={settings.supersampleFactor === sf.id}
+                      onClick={() =>
+                        onChangeSettings({ ...settings, supersampleFactor: sf.id })
+                      }
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                        settings.supersampleFactor === sf.id
+                          ? 'bg-[#252B36] text-white'
+                          : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      {sf.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.thinDetailStrokes}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, thinDetailStrokes: e.target.checked })
+                  }
+                  className="rounded border-white/20 bg-[#0E1014] text-blue-600 focus:ring-blue-500"
+                />
+                <span>Усиление тонких деталей (усы, ресницы)</span>
+              </label>
+
+              {settings.thinDetailStrokes && (
+                <div className="pl-1">
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <label htmlFor="thin-detail-sens" className="text-slate-300">
+                      Захват тонких штрихов
+                    </label>
+                    <span className="font-mono tabular-nums text-slate-100">
+                      {settings.thinDetailSensitivity}%
+                    </span>
+                  </div>
+                  <input
+                    id="thin-detail-sens"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={settings.thinDetailSensitivity}
+                    onChange={(e) =>
+                      onChangeSettings({
+                        ...settings,
+                        thinDetailSensitivity: Number(e.target.value),
+                      })
+                    }
+                    className="w-full studio-slider"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 2. Colors & Strict Grayscale */}
+          <div className="border-t border-white/8 pt-4 space-y-3">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.grayscaleMode}
+                onChange={(e) =>
+                  onChangeSettings({
+                    ...settings,
+                    grayscaleMode: e.target.checked,
+                    customPalette: null,
+                  })
+                }
+                className="rounded border-white/20 bg-[#0E1014] text-blue-600 focus:ring-blue-500"
+              />
+              <span>Строгий монохром (Grayscale)</span>
+            </label>
+
             <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
                 <input
@@ -501,26 +791,28 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               />
             </div>
 
-            <div>
-              <div className="flex items-center justify-between text-xs mb-1.5">
-                <label htmlFor="trace-global-sensitivity" className="text-slate-300">
-                  Глобальная чувствительность цвета
-                </label>
-                <span className="font-mono tabular-nums text-slate-100">
-                  {settings.globalColorSensitivity}%
-                </span>
+            {!settings.grayscaleMode && (
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <label htmlFor="trace-global-sensitivity" className="text-slate-300">
+                    Чувствительность оттенков
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-100">
+                    {settings.globalColorSensitivity}%
+                  </span>
+                </div>
+                <input
+                  id="trace-global-sensitivity"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={2}
+                  value={settings.globalColorSensitivity}
+                  onChange={(e) => onChangeGlobalSensitivity(Number(e.target.value))}
+                  className="w-full studio-slider"
+                />
               </div>
-              <input
-                id="trace-global-sensitivity"
-                type="range"
-                min={0}
-                max={100}
-                step={2}
-                value={settings.globalColorSensitivity}
-                onChange={(e) => onChangeGlobalSensitivity(Number(e.target.value))}
-                className="w-full studio-slider"
-              />
-            </div>
+            )}
 
             {/* Active Vector Palette + Local Color Sensitivity + Eyedropper */}
             <div className="pt-1 space-y-2">
@@ -602,21 +894,24 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 </div>
               )}
             </div>
+          </div>
 
-            {/* Bezier Curve Fitting Variant */}
-            <div className="pt-1 space-y-2">
+          {/* 3. Bezier Curve Fitting (Clean 2-Axis Controls) & Topology */}
+          <div className="border-t border-white/8 pt-4 space-y-3">
+            <div className="space-y-2">
               <div className="text-xs font-medium text-slate-300">
-                Вариант кривых Безье
+                Режим кривых Безье
               </div>
               <div
                 role="group"
-                aria-label="Вариант кривых Безье"
+                aria-label="Режим кривых Безье"
                 className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0E1014] border border-white/8"
               >
                 {CURVE_MODES.map((cm) => (
                   <button
                     key={cm.id}
                     type="button"
+                    aria-pressed={settings.curveMode === cm.id}
                     onClick={() => onChangeSettings({ ...settings, curveMode: cm.id })}
                     className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors truncate cursor-pointer ${
                       settings.curveMode === cm.id
@@ -635,26 +930,58 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
             <div>
               <div className="flex items-center justify-between text-xs mb-1.5">
-                <label htmlFor="trace-smoothing" className="text-slate-300">
-                  Сглаживание Безье
+                <label htmlFor="trace-simplify" className="text-slate-300">
+                  Точность прилегания (допуск)
                 </label>
                 <span className="font-mono tabular-nums text-slate-100">
-                  {settings.smoothing}%
+                  {settings.simplifyTolerance.toFixed(1)} px
                 </span>
               </div>
               <input
-                id="trace-smoothing"
+                id="trace-simplify"
                 type="range"
-                min={0}
-                max={100}
-                step={2}
-                value={settings.smoothing}
+                min={0.3}
+                max={3.5}
+                step={0.1}
+                value={settings.simplifyTolerance}
                 onChange={(e) =>
-                  onChangeSettings({ ...settings, smoothing: Number(e.target.value) })
+                  onChangeSettings({
+                    ...settings,
+                    simplifyTolerance: Number(e.target.value),
+                  })
                 }
                 className="w-full studio-slider"
               />
+              <div className="flex justify-between text-[10px] text-slate-500 mt-0.5">
+                <span>Точнее (больше узлов)</span>
+                <span>Плавнее дуги</span>
+              </div>
             </div>
+
+            {settings.curveMode !== 'poly' && (
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <label htmlFor="trace-corner" className="text-slate-300">
+                    Острота углов
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-100">
+                    {settings.cornerAngle}°
+                  </span>
+                </div>
+                <input
+                  id="trace-corner"
+                  type="range"
+                  min={20}
+                  max={135}
+                  step={5}
+                  value={settings.cornerAngle}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, cornerAngle: Number(e.target.value) })
+                  }
+                  className="w-full studio-slider"
+                />
+              </div>
+            )}
 
             <div>
               <div className="flex items-center justify-between text-xs mb-1.5">
@@ -682,53 +1009,34 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               />
             </div>
 
-            <div>
-              <div className="flex items-center justify-between text-xs mb-1.5">
-                <label htmlFor="trace-simplify" className="text-slate-300">
-                  Упрощение узлов
-                </label>
-                <span className="font-mono tabular-nums text-slate-100">
-                  {settings.simplifyTolerance.toFixed(1)}
-                </span>
+            <div className="space-y-1.5 pt-1">
+              <div className="text-xs font-medium text-slate-300">Топология слоёв</div>
+              <div
+                role="group"
+                aria-label="Топология слоёв"
+                className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0E1014] border border-white/8"
+              >
+                {TOPOLOGY_MODES.map((tm) => (
+                  <button
+                    key={tm.id}
+                    type="button"
+                    aria-pressed={settings.topologyMode === tm.id}
+                    onClick={() =>
+                      onChangeSettings({ ...settings, topologyMode: tm.id })
+                    }
+                    className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors truncate cursor-pointer ${
+                      settings.topologyMode === tm.id
+                        ? 'bg-[#252B36] text-white'
+                        : 'text-slate-400 hover:text-slate-100'
+                    }`}
+                  >
+                    {tm.label}
+                  </button>
+                ))}
               </div>
-              <input
-                id="trace-simplify"
-                type="range"
-                min={0.3}
-                max={3.5}
-                step={0.1}
-                value={settings.simplifyTolerance}
-                onChange={(e) =>
-                  onChangeSettings({
-                    ...settings,
-                    simplifyTolerance: Number(e.target.value),
-                  })
-                }
-                className="w-full studio-slider"
-              />
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between text-xs mb-1.5">
-                <label htmlFor="trace-corner" className="text-slate-300">
-                  Порог острого угла
-                </label>
-                <span className="font-mono tabular-nums text-slate-100">
-                  {settings.cornerAngle}°
-                </span>
-              </div>
-              <input
-                id="trace-corner"
-                type="range"
-                min={20}
-                max={130}
-                step={5}
-                value={settings.cornerAngle}
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, cornerAngle: Number(e.target.value) })
-                }
-                className="w-full studio-slider"
-              />
+              <p className="text-[11px] text-slate-400 leading-snug">
+                {TOPOLOGY_MODES.find((t) => t.id === settings.topologyMode)?.hint ?? ''}
+              </p>
             </div>
           </div>
 

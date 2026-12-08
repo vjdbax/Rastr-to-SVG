@@ -52,6 +52,10 @@ export type ContourRenderMode = 'fill' | 'fill-stroke' | 'stroke-only';
 
 export type CurveFitMode = 'auto' | 'smooth' | 'tight' | 'poly';
 
+export type SupersampleFactor = 1 | 2 | 4;
+
+export type LayerTopologyMode = 'cutout' | 'stacking';
+
 export interface PaletteColorEntry {
   hex: string;
   sensitivity: number; // 0..100 local capture sensitivity (50 = neutral)
@@ -60,12 +64,21 @@ export interface PaletteColorEntry {
 export interface TraceSettings {
   autoColorCount: boolean;
   colorCount: number; // 2..16
+  grayscaleMode: boolean; // strict luminance-only grayscale quantization
   globalColorSensitivity: number; // 0..100 global color separation sensitivity
   customPalette: PaletteColorEntry[] | null; // active per-color palette when edited/pinned
+  // Preprocessing & Hybrid Engine
+  supersampleFactor: SupersampleFactor; // 1x, 2x, 4x upscaling before tracing
+  bilateralFilter: boolean; // edge-preserving smoothing
+  bilateralStrength: number; // 0..100
+  thinDetailStrokes: boolean; // extract thin whiskers/lines as SVG strokes
+  thinDetailSensitivity: number; // 0..100 boost for delicate whiskers/eyelashes
+  topologyMode: LayerTopologyMode; // 'cutout' planar shared borders or 'stacking' layered underlay
+  // Curve Fitting & Thresholds
   curveMode: CurveFitMode;
-  smoothing: number; // 0..100
+  smoothing: number; // 0..100 (legacy preset alignment, derived automatically)
   detailThreshold: number; // 2..120
-  simplifyTolerance: number; // 0.3..4.0
+  simplifyTolerance: number; // 0.3..3.5 px fit tolerance
   cornerAngle: number; // 20..140 degrees
   ignoreBackground: boolean;
   despeckle: boolean;

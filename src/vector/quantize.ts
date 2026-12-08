@@ -113,9 +113,42 @@ interface ColorBin {
   weight: number;
 }
 
+export function computeLuminance(r: number, g: number, b: number): number {
+  return Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+}
+
+/**
+ * Detects whether an image is effectively monochrome / black-and-white
+ * (e.g. a monochrome photo whose JPEG dark shadows contain subtle blue chroma noise).
+ */
+export function isImageNearMonochrome(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): boolean {
+  const total = width * height;
+  if (total === 0) return false;
+  let opaque = 0;
+  let chromaCount = 0;
+  for (let i = 0; i < total; i++) {
+    const off = i * 4;
+    if (rgba[off + 3] < 128) continue;
+    opaque++;
+    const r = rgba[off];
+    const g = rgba[off + 1];
+    const b = rgba[off + 2];
+    const spread = Math.max(r, g, b) - Math.min(r, g, b);
+    if (spread > 22) {
+      chromaCount++;
+    }
+  }
+  return opaque > 0 && chromaCount / opaque < 0.025;
+}
+
 function extractColorBins(
   rgba: Uint8ClampedArray,
-  totalPixels: number
+  totalPixels: number,
+  grayscaleMode = false
 ): { bins: ColorBin[]; opaquePixels: number } {
   const binMap = new Map<number, { rSum: number; gSum: number; bSum: number; count: number }>();
   let opaquePixels = 0;
@@ -124,10 +157,16 @@ function extractColorBins(
     const off = i * 4;
     if (rgba[off + 3] < 128) continue;
     opaquePixels++;
-    const r = rgba[off];
-    const g = rgba[off + 1];
-    const b = rgba[off + 2];
-    const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    const rawR = rgba[off];
+    const rawG = rgba[off + 1];
+    const rawB = rgba[off + 2];
+    const lum = grayscaleMode ? computeLuminance(rawR, rawG, rawB) : 0;
+    const r = grayscaleMode ? lum : rawR;
+    const g = grayscaleMode ? lum : rawG;
+    const b = grayscaleMode ? lum : rawB;
+    const key = grayscaleMode
+      ? lum >> 1
+      : ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
     const existing = binMap.get(key);
     if (existing) {
       existing.rSum += r;
@@ -155,16 +194,18 @@ function extractColorBins(
 
 /**
  * Automatically estimates the optimal number of distinct color layers (2..12)
- * using opponent-color perceptual distance and global color sensitivity.
+ * using opponent-color perceptual distance (or pure luminance in grayscaleMode)
+ * and global color sensitivity.
  */
 export function estimateOptimalColorCount(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-  globalColorSensitivity = 55
+  globalColorSensitivity = 55,
+  grayscaleMode = false
 ): number {
   const totalPixels = width * height;
-  const { bins, opaquePixels } = extractColorBins(rgba, totalPixels);
+  const { bins, opaquePixels } = extractColorBins(rgba, totalPixels, grayscaleMode);
   if (bins.length <= 2 || opaquePixels === 0) return 2;
 
   // Allow delicate accents (e.g. pale cyan eye/tooth shading) down to 0.08% of opaque pixels
@@ -229,9 +270,10 @@ function buildColorCentroids(
   rgba: Uint8ClampedArray,
   totalPixels: number,
   k: number,
-  globalColorSensitivity: number
+  globalColorSensitivity: number,
+  grayscaleMode = false
 ): RgbColor[] {
-  const { bins } = extractColorBins(rgba, totalPixels);
+  const { bins } = extractColorBins(rgba, totalPixels, grayscaleMode);
   if (bins.length === 0) return [{ r: 0, g: 0, b: 0 }];
   if (bins.length <= k) {
     return bins.map((b) => ({ r: b.r, g: b.g, b: b.b }));
@@ -316,10 +358,17 @@ function buildColorCentroids(
     }
   }
 
+  const normalized = grayscaleMode
+    ? centroids.map((c) => {
+        const lum = Math.round(0.299 * c.r + 0.587 * c.g + 0.114 * c.b);
+        return { r: lum, g: lum, b: lum };
+      })
+    : centroids;
+
   const sens = Math.max(0, Math.min(100, globalColorSensitivity)) / 100;
   const mergeThreshSq = Math.pow(10 - sens * 7, 2);
   const merged: RgbColor[] = [];
-  for (const c of centroids) {
+  for (const c of normalized) {
     const dup = merged.some(
       (m) =>
         perceptualColorDistSq(c.r, c.g, c.b, m.r, m.g, m.b, globalColorSensitivity) <
@@ -327,7 +376,7 @@ function buildColorCentroids(
     );
     if (!dup) merged.push(c);
   }
-  return merged.length > 0 ? merged : centroids;
+  return merged.length > 0 ? merged : normalized;
 }
 
 /**
@@ -510,6 +559,7 @@ export function quantizeImageData(
     ignoreBackground?: boolean;
     despeckle?: boolean;
     globalColorSensitivity?: number;
+    grayscaleMode?: boolean;
     customPalette?: PaletteColorEntry[] | null;
   } = {}
 ): QuantizedResult {
@@ -517,6 +567,7 @@ export function quantizeImageData(
     ignoreBackground = true,
     despeckle = true,
     globalColorSensitivity = 55,
+    grayscaleMode = false,
     customPalette = null,
   } = options;
   const totalPixels = width * height;
@@ -524,8 +575,13 @@ export function quantizeImageData(
 
   const hasCustom = Array.isArray(customPalette) && customPalette.length > 0;
   const centroids: RgbColor[] = hasCustom
-    ? customPalette.map((entry) => hexToRgb(entry.hex))
-    : buildColorCentroids(rgba, totalPixels, k, globalColorSensitivity);
+    ? customPalette.map((entry) => {
+        const rgb = hexToRgb(entry.hex);
+        if (!grayscaleMode) return rgb;
+        const lum = computeLuminance(rgb.r, rgb.g, rgb.b);
+        return { r: lum, g: lum, b: lum };
+      })
+    : buildColorCentroids(rgba, totalPixels, k, globalColorSensitivity, grayscaleMode);
 
   const sensitivityWeights = new Float64Array(centroids.length);
   for (let c = 0; c < centroids.length; c++) {
@@ -542,9 +598,13 @@ export function quantizeImageData(
       labels[i] = -1;
       continue;
     }
-    const r = rgba[off];
-    const g = rgba[off + 1];
-    const b = rgba[off + 2];
+    const rawR = rgba[off];
+    const rawG = rgba[off + 1];
+    const rawB = rgba[off + 2];
+    const lum = grayscaleMode ? computeLuminance(rawR, rawG, rawB) : 0;
+    const r = grayscaleMode ? lum : rawR;
+    const g = grayscaleMode ? lum : rawG;
+    const b = grayscaleMode ? lum : rawB;
     let bestC = 0;
     let bestD = Infinity;
     for (let c = 0; c < centroids.length; c++) {
@@ -624,7 +684,15 @@ export function quantizeImageData(
   }
 
   const palette = hasCustom
-    ? customPalette.map((e) => e.hex.toUpperCase())
+    ? customPalette.map((e) =>
+        grayscaleMode
+          ? (() => {
+              const rgb = hexToRgb(e.hex);
+              const lum = computeLuminance(rgb.r, rgb.g, rgb.b);
+              return rgbToHex(lum, lum, lum);
+            })()
+          : e.hex.toUpperCase()
+      )
     : centroids.map((c) => rgbToHex(c.r, c.g, c.b));
 
   return {

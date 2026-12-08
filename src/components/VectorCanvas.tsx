@@ -439,6 +439,7 @@ export const VectorCanvas: React.FC<VectorCanvasProps> = ({
                                     ? uiStroke * 1.1
                                     : 0
                             }
+                            strokeLinecap="round"
                             strokeLinejoin="round"
                             opacity={path.opacity}
                             className={

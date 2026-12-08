@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { estimateOptimalColorCount, quantizeImageData } from './quantize';
+import { estimateOptimalColorCount, isImageNearMonochrome, quantizeImageData } from './quantize';
 import {
   buildContourHierarchy,
   computeMaskOutwardOffset,
@@ -10,6 +10,8 @@ import {
   traceRgbaToVectorDocument,
 } from './trace';
 import { historyReducer, INITIAL_HISTORY_STATE } from './history';
+import { applyBilateralFilter, preprocessRasterForTracing } from './preprocess';
+import { extractThinDetailStrokes } from './thinDetails';
 import {
   closestPointOnSubpath,
   documentToSvgString,
@@ -21,6 +23,7 @@ import {
 import {
   deleteAnchorPoint,
   insertAnchorOnPathAtPoint,
+  mergeLayersIntoTarget,
   mergeLayerWithBelow,
   moveAnchorNode,
   moveBezierHandle,
@@ -174,6 +177,7 @@ test('layer and node operations update colors, merge layers, and edit Bezier han
 
   let doc = traceRgbaToVectorDocument(buf, w, h, 360, 360, {
     ...DEFAULT_TRACE_SETTINGS,
+    autoColorCount: false,
     colorCount: 3,
     detailThreshold: 4,
     ignoreBackground: true,
@@ -638,4 +642,269 @@ test('defringing, local color sensitivity, and smooth T-junction alignment work 
     'Adjacent regions must meet at exact shared T-junction vertex'
   );
 });
+
+test('applyBilateralFilter smooths gradient noise while keeping sharp contrast edges crisp', () => {
+  const w = 24;
+  const h = 24;
+  // Left half dark gray (~24) with +/- 10 checkerboard noise; right half bright white (~236)
+  const buf = makeRgbaBuffer(w, h, (x, y) => {
+    if (x < 12) {
+      const n = (x + y) % 2 === 0 ? 10 : -10;
+      const v = 24 + n;
+      return [v, v, v, 255];
+    }
+    return [236, 236, 236, 255];
+  });
+
+  const filtered = applyBilateralFilter(buf, w, h, 70);
+  // Checkerboard noise (diff=20) in flat region [4, 12] should smooth tightly down toward ~24
+  const noisyDiff = Math.abs(filtered[(12 * w + 4) * 4] - filtered[(12 * w + 5) * 4]);
+  assert.ok(noisyDiff <= 5, `Bilateral filter should smooth interior noise (diff=${noisyDiff})`);
+
+  // Sharp step boundary between x=11 (dark) and x=12 (white) must remain high-contrast
+  const leftSide = filtered[(12 * w + 11) * 4];
+  const rightSide = filtered[(12 * w + 12) * 4];
+  assert.ok(
+    rightSide - leftSide >= 170,
+    `Bilateral filter must preserve sharp edge (left=${leftSide}, right=${rightSide})`
+  );
+});
+
+test('preprocessRasterForTracing upscales 2x/4x cleanly with exact scaleFactor', () => {
+  const w = 24;
+  const h = 24;
+  const buf = makeRgbaBuffer(w, h, (x, y) =>
+    x + y > 24 ? [240, 240, 240, 255] : [18, 22, 28, 255]
+  );
+
+  const p2 = preprocessRasterForTracing(buf, w, h, {
+    bilateralFilter: true,
+    bilateralStrength: 50,
+    supersampleFactor: 2,
+  });
+  assert.equal(p2.width, 48);
+  assert.equal(p2.height, 48);
+  assert.equal(p2.scaleFactor, 2);
+
+  const p4 = preprocessRasterForTracing(buf, w, h, {
+    bilateralFilter: false,
+    supersampleFactor: 4,
+  });
+  assert.equal(p4.width, 96);
+  assert.equal(p4.height, 96);
+  assert.equal(p4.scaleFactor, 4);
+});
+
+test('thinDetailStrokes extracts 1px whiskers as open Bezier stroke paths even at high detailThreshold', () => {
+  const w = 48;
+  const h = 48;
+  // Dark body [6..42) with a bright 1px curved whisker spanning x=10..34 at y ~ 20..24
+  const buf = makeRgbaBuffer(w, h, (x, y) => {
+    if (x < 4 || x >= 44 || y < 4 || y >= 44) return [0, 0, 0, 0];
+    const wy = Math.round(20 + 0.008 * (x - 10) * (x - 10));
+    if (x >= 10 && x <= 34 && y === wy) {
+      return [245, 245, 245, 255];
+    }
+    return [18, 20, 24, 255];
+  });
+
+  const doc = traceRgbaToVectorDocument(buf, w, h, 480, 480, {
+    ...DEFAULT_TRACE_SETTINGS,
+    autoColorCount: false,
+    colorCount: 2,
+    supersampleFactor: 2,
+    bilateralFilter: false,
+    thinDetailStrokes: true,
+    detailThreshold: 14, // larger than 1px*25 whisker area? Wait: 25px > 14; let's verify whisker is emitted as open stroke
+    ignoreBackground: false,
+  });
+
+  const allPaths = doc.layers.flatMap((l) => l.paths);
+  const strokePaths = allPaths.filter(
+    (p) => p.fill === 'none' && p.subpaths.some((sp) => !sp.closed)
+  );
+  assert.ok(
+    strokePaths.length >= 1,
+    'Hybrid thin-detail engine must extract thin high-contrast whisker as open stroke path'
+  );
+  const svg = documentToSvgString(doc);
+  assert.ok(svg.includes('stroke-linecap="round"'));
+});
+
+test('topologyMode stacking builds solid darker underlay while preserving darker pupils inside eyes', () => {
+  const w = 48;
+  const h = 48;
+  // Outer transparent bg, dark face (#14161A), enclosed white eye (#F5F5F5), and dark pupil (#14161A) inside eye!
+  const buf = makeRgbaBuffer(w, h, (x, y) => {
+    const dx = x - 24;
+    const dy = y - 24;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > 20 * 20) return [0, 0, 0, 0]; // transparent outer
+    if (d2 <= 3 * 3) return [20, 22, 26, 255]; // dark pupil inside white eye
+    if (d2 <= 10 * 10) return [245, 245, 245, 255]; // white sclera
+    return [20, 22, 26, 255]; // dark outer face
+  });
+
+  const stackedDoc = traceRgbaToVectorDocument(buf, w, h, 480, 480, {
+    ...DEFAULT_TRACE_SETTINGS,
+    autoColorCount: false,
+    colorCount: 2,
+    supersampleFactor: 2,
+    bilateralFilter: false,
+    thinDetailStrokes: false,
+    topologyMode: 'stacking',
+    detailThreshold: 4,
+    ignoreBackground: false,
+  });
+
+  assert.equal(stackedDoc.layers.length, 2);
+  // Bottom layer must be darkest (#14161A) and solid underlay (1 outer loop, 0 interior seam holes!)
+  const baseLayer = stackedDoc.layers[0];
+  const topLayer = stackedDoc.layers[1];
+  assert.equal(baseLayer.paths[0].subpaths.length, 1, 'Dark underlay should have 1 solid silhouette subpath');
+  // Top white layer must still keep the pupil hole (2 subpaths: sclera outer + pupil cutout)
+  assert.equal(topLayer.paths[0].subpaths.length, 2, 'White eye layer must cut out pupil hole so dark base shows through');
+});
+
+test('grayscaleMode eliminates blue shadow tints and isImageNearMonochrome distinguishes monochrome vs color', () => {
+  const w = 32;
+  const h = 32;
+  // Subtle JPEG shadow blue casts [7,7,16], [45,45,66] inside a dark monochrome image
+  const monoBuf = makeRgbaBuffer(w, h, (x, y) => {
+    if (x >= 20 && y >= 20) return [228, 228, 232, 255];
+    if (x >= 10 && y >= 10) return [45, 45, 66, 255];
+    return [7, 7, 16, 255];
+  });
+
+  assert.equal(isImageNearMonochrome(monoBuf, w, h), true);
+
+  const q = quantizeImageData(monoBuf, w, h, 3, {
+    ignoreBackground: false,
+    despeckle: false,
+    grayscaleMode: true,
+  });
+
+  for (const hex of q.palette) {
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    assert.equal(r, g, `Expected pure neutral gray R===G for ${hex}`);
+    assert.equal(g, b, `Expected pure neutral gray G===B for ${hex}`);
+  }
+
+  const colorBuf = makeRgbaBuffer(w, h, (x) =>
+    x < 16 ? [220, 40, 40, 255] : [30, 140, 220, 255]
+  );
+  assert.equal(isImageNearMonochrome(colorBuf, w, h), false);
+});
+
+test('mergeLayersIntoTarget combines non-adjacent layers and unifies fill and matching stroke color', () => {
+  const mkLayer = (id: string, color: string) => ({
+    id,
+    name: `Цвет (${color})`,
+    color,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    paths: [
+      {
+        id: `p-${id}`,
+        name: `path-${id}`,
+        fill: color,
+        stroke: color,
+        strokeWidth: 1,
+        opacity: 1,
+        subpaths: [],
+      },
+    ],
+  });
+
+  const doc = {
+    id: 'doc-merge',
+    name: 'merge',
+    width: 100,
+    height: 100,
+    layers: [mkLayer('L1', '#111111'), mkLayer('L2', '#888888'), mkLayer('L3', '#222222')],
+  };
+
+  const merged = mergeLayersIntoTarget(doc, 'L1', ['L3']);
+  assert.equal(merged.layers.length, 2);
+  assert.deepEqual(
+    merged.layers.map((l) => l.id),
+    ['L1', 'L2']
+  );
+  assert.equal(merged.layers[0].paths.length, 2);
+  assert.equal(merged.layers[0].paths[1].fill, '#111111');
+  assert.equal(merged.layers[0].paths[1].stroke, '#111111');
+});
+
+test('continuous simplifyTolerance produces smooth monotonic node reduction across auto & smooth modes', () => {
+  const circlePoly = Array.from({ length: 120 }, (_, i) => {
+    const a = (i / 120) * Math.PI * 2;
+    const jitter = ((i % 3) - 1) * 0.25;
+    return { x: 80 + Math.cos(a) * (40 + jitter), y: 80 + Math.sin(a) * (40 + jitter) };
+  });
+
+  const tightPts = fitClosedLoopToBezierAnchors(
+    circlePoly,
+    { curveMode: 'auto', smoothing: 60, simplifyTolerance: 0.4, cornerAngle: 55 },
+    true
+  );
+  const midPts = fitClosedLoopToBezierAnchors(
+    circlePoly,
+    { curveMode: 'auto', smoothing: 60, simplifyTolerance: 1.2, cornerAngle: 55 },
+    true
+  );
+  const loosePts = fitClosedLoopToBezierAnchors(
+    circlePoly,
+    { curveMode: 'smooth', smoothing: 60, simplifyTolerance: 2.6, cornerAngle: 55 },
+    true
+  );
+
+  assert.ok(tightPts.length >= midPts.length, `Expected tight (${tightPts.length}) >= mid (${midPts.length})`);
+  assert.ok(midPts.length >= loosePts.length, `Expected mid (${midPts.length}) >= loose (${loosePts.length})`);
+  assert.ok(loosePts.length <= 8, `Smooth circle fit should stay <=8 nodes, got ${loosePts.length}`);
+});
+
+test('extractThinDetailStrokes sensitivity captures subtle whiskers at higher sensitivity values', () => {
+  const w = 48;
+  const h = 48;
+  const labels = new Int16Array(w * h).fill(0);
+  // 1px 4-connected filament with moderate gray contrast (~58 perceptual distance from dark charcoal #181818)
+  let prevY = 22;
+  for (let x = 8; x <= 32; x++) {
+    const y = Math.round(22 + 0.012 * (x - 8) * (x - 8));
+    labels[y * w + x] = 1;
+    if (y !== prevY) {
+      labels[prevY * w + x] = 1;
+      prevY = y;
+    }
+  }
+  const palette = ['#181818', '#666666'];
+
+  const lowSens = extractThinDetailStrokes(
+    labels,
+    w,
+    h,
+    palette,
+    1,
+    12,
+    { curveMode: 'smooth', smoothing: 60, simplifyTolerance: 0.9, cornerAngle: 55 },
+    10
+  );
+  const highSens = extractThinDetailStrokes(
+    labels,
+    w,
+    h,
+    palette,
+    1,
+    12,
+    { curveMode: 'smooth', smoothing: 60, simplifyTolerance: 0.9, cornerAngle: 55 },
+    90
+  );
+
+  assert.equal(lowSens.strokes.length, 0, 'Low sensitivity should ignore lower-contrast subtle filament');
+  assert.ok(highSens.strokes.length >= 1, 'High sensitivity should capture subtle filament as open Bezier stroke');
+});
+
 

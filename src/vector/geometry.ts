@@ -379,12 +379,20 @@ function reparameterizeBezier(pts: Point2D[], seg: CubicSeg, u: number[]): numbe
   return next;
 }
 
-function computeSpanTangentStart(pts: Point2D[]): Point2D {
+function spanArcLength(pts: Point2D[]): number {
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) {
+    len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  }
+  return len;
+}
+
+function computeSpanTangentStart(pts: Point2D[], scaleFactor = 1): Point2D {
   const n = pts.length;
   if (n < 2) return { x: 1, y: 0 };
   if (n === 2) return normVec(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-  const chord = Math.hypot(pts[n - 1].x - pts[0].x, pts[n - 1].y - pts[0].y);
-  const targetDist = Math.min(2.6, Math.max(0.75, chord * 0.22));
+  const arcLen = spanArcLength(pts);
+  const targetDist = Math.min(9.0 * scaleFactor, Math.max(1.8 * scaleFactor, arcLen * 0.16));
   let acc = 0;
   let idx = 1;
   while (idx < n - 1) {
@@ -395,12 +403,12 @@ function computeSpanTangentStart(pts: Point2D[]): Point2D {
   return normVec(pts[idx].x - pts[0].x, pts[idx].y - pts[0].y);
 }
 
-function computeSpanTangentEnd(pts: Point2D[]): Point2D {
+function computeSpanTangentEnd(pts: Point2D[], scaleFactor = 1): Point2D {
   const n = pts.length;
   if (n < 2) return { x: -1, y: 0 };
   if (n === 2) return normVec(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-  const chord = Math.hypot(pts[n - 1].x - pts[0].x, pts[n - 1].y - pts[0].y);
-  const targetDist = Math.min(2.6, Math.max(0.75, chord * 0.22));
+  const arcLen = spanArcLength(pts);
+  const targetDist = Math.min(9.0 * scaleFactor, Math.max(1.8 * scaleFactor, arcLen * 0.16));
   let acc = 0;
   let idx = n - 2;
   while (idx > 0) {
@@ -411,17 +419,18 @@ function computeSpanTangentEnd(pts: Point2D[]): Point2D {
   return normVec(pts[idx].x - pts[n - 1].x, pts[idx].y - pts[n - 1].y);
 }
 
-function computeCenterTangent(pts: Point2D[], splitIdx: number): Point2D {
+function computeCenterTangent(pts: Point2D[], splitIdx: number, scaleFactor = 1): Point2D {
   const n = pts.length;
+  const reach = 2.0 * scaleFactor;
   let backIdx = Math.max(0, splitIdx - 1);
   let accBack = 0;
-  while (backIdx > 0 && accBack < 1.2) {
+  while (backIdx > 0 && accBack < reach) {
     accBack += Math.hypot(pts[backIdx].x - pts[backIdx - 1].x, pts[backIdx].y - pts[backIdx - 1].y);
     backIdx--;
   }
   let fwdIdx = Math.min(n - 1, splitIdx + 1);
   let accFwd = 0;
-  while (fwdIdx < n - 1 && accFwd < 1.2) {
+  while (fwdIdx < n - 1 && accFwd < reach) {
     accFwd += Math.hypot(pts[fwdIdx + 1].x - pts[fwdIdx].x, pts[fwdIdx + 1].y - pts[fwdIdx].y);
     fwdIdx++;
   }
@@ -454,7 +463,8 @@ function fitCubicSubchainRecursive(
   tHat2: Point2D,
   errorTol: number,
   depth = 0,
-  hasExternalTangentHint = false
+  hasExternalTangentHint = false,
+  scaleFactor = 1
 ): CubicSeg[] {
   const n = pts.length;
   if (n <= 1) return [];
@@ -480,7 +490,7 @@ function fitCubicSubchainRecursive(
   }
 
   // Collapse genuinely flat spans to a single straight segment instead of tiny Bezier curves
-  const flatTol = Math.min(0.32, errorTol * 0.35);
+  const flatTol = Math.min(0.32 * scaleFactor, errorTol * 0.35);
   if (depth > 0 && maxChordDeviation(pts) <= flatTol) {
     return [{ p0: pts[0], p1: pts[0], p2: pts[n - 1], p3: pts[n - 1] }];
   }
@@ -491,6 +501,17 @@ function fitCubicSubchainRecursive(
 
   if (maxError <= errorTol) {
     return [seg];
+  }
+
+  // Test clean circular-arc cubic approximation before subdividing sweeping arcs
+  if (n >= 4) {
+    const arcSeg = tryCircularArcCubic(pts, tHat1, tHat2);
+    if (arcSeg) {
+      const arcErr = computeMaxBezierError(pts, arcSeg, u).maxError;
+      if (arcErr <= errorTol * 1.04) {
+        return [arcSeg];
+      }
+    }
   }
 
   if (maxError <= errorTol * 8) {
@@ -507,76 +528,117 @@ function fitCubicSubchainRecursive(
   }
 
   const chord = Math.hypot(pts[n - 1].x - pts[0].x, pts[n - 1].y - pts[0].y);
-  if (depth >= 10 || (n <= 4 && chord <= Math.max(2.0, errorTol * 2.0))) {
+  if (depth >= 10 || (n <= 4 && chord <= Math.max(2.0 * scaleFactor, errorTol * 2.0))) {
     return [seg];
   }
 
   const clampedSplit = Math.max(1, Math.min(n - 2, splitPoint));
-  const tCenter = computeCenterTangent(pts, clampedSplit);
+  const tCenter = computeCenterTangent(pts, clampedSplit, scaleFactor);
   const left = fitCubicSubchainRecursive(
     pts.slice(0, clampedSplit + 1),
     tHat1,
     { x: -tCenter.x, y: -tCenter.y },
     errorTol,
-    depth + 1
+    depth + 1,
+    false,
+    scaleFactor
   );
   const right = fitCubicSubchainRecursive(
     pts.slice(clampedSplit),
     tCenter,
     tHat2,
     errorTol,
-    depth + 1
+    depth + 1,
+    false,
+    scaleFactor
   );
   return left.concat(right);
 }
 
 /**
- * Detects macro graphic corners along a smoothed chain using a distance-windowed
- * chord angle so 1px staircase jitter never triggers false corners.
+ * Evaluates symmetric chord angle around vertex i using BOTH minimum step count (4-8 steps)
+ * and Euclidean window distance to separate staircase jitter from genuine macro corners.
+ */
+function evalWindowedAngle(
+  pts: Point2D[],
+  i: number,
+  closed: boolean,
+  windowDist: number,
+  minSteps: number
+): { angle: number; valid: boolean } {
+  const n = pts.length;
+  let accBack = 0;
+  let backIdx = i;
+  let stepsBack = 0;
+  while (stepsBack < n - 1) {
+    const prevIdx = closed ? (backIdx - 1 + n) % n : backIdx - 1;
+    if (prevIdx < 0) break;
+    accBack += Math.hypot(pts[backIdx].x - pts[prevIdx].x, pts[backIdx].y - pts[prevIdx].y);
+    backIdx = prevIdx;
+    stepsBack++;
+    if (accBack >= windowDist && stepsBack >= minSteps) break;
+  }
+
+  let accFwd = 0;
+  let fwdIdx = i;
+  let stepsFwd = 0;
+  while (stepsFwd < n - 1) {
+    const nextIdx = closed ? (fwdIdx + 1) % n : fwdIdx + 1;
+    if (!closed && nextIdx >= n) break;
+    accFwd += Math.hypot(pts[nextIdx].x - pts[fwdIdx].x, pts[nextIdx].y - pts[fwdIdx].y);
+    fwdIdx = nextIdx;
+    stepsFwd++;
+    if (accFwd >= windowDist && stepsFwd >= minSteps) break;
+  }
+
+  if (backIdx === i || fwdIdx === i) return { angle: 0, valid: false };
+  if (!closed && (accBack < windowDist * 0.7 || accFwd < windowDist * 0.7)) {
+    return { angle: 0, valid: false };
+  }
+  const vin = normVec(pts[i].x - pts[backIdx].x, pts[i].y - pts[backIdx].y);
+  const vout = normVec(pts[fwdIdx].x - pts[i].x, pts[fwdIdx].y - pts[i].y);
+  const dot = Math.max(-1, Math.min(1, vin.x * vout.x + vin.y * vout.y));
+  return { angle: Math.acos(dot), valid: true };
+}
+
+/**
+ * Detects macro graphic corners along a smoothed chain using a multi-step
+ * dual-scale chord angle so 1-2px staircase jitter never triggers false corners.
  */
 function detectCornerIndices(
   pts: Point2D[],
   closed: boolean,
   cornerAngleDeg: number,
-  windowDist = 3.0
+  windowDist = 4.5,
+  scaleFactor = 1
 ): number[] {
   const n = pts.length;
   const cornerRad = (Math.max(15, Math.min(165, cornerAngleDeg)) * Math.PI) / 180;
+  const minSteps = Math.min(
+    Math.max(2, Math.floor((n - 1) / 3)),
+    Math.max(4, Math.round(4 * scaleFactor))
+  );
+  const macroWindowDist = windowDist * 1.65;
   const angles = new Float64Array(n);
 
   for (let i = 0; i < n; i++) {
     if (!closed && (i === 0 || i === n - 1)) continue;
+    const nearRes = evalWindowedAngle(pts, i, closed, windowDist, minSteps);
+    if (!nearRes.valid || nearRes.angle < cornerRad) continue;
 
-    let accBack = 0;
-    let backIdx = i;
-    let steps = 0;
-    while (steps < n - 1) {
-      const prevIdx = closed ? (backIdx - 1 + n) % n : backIdx - 1;
-      if (prevIdx < 0) break;
-      accBack += Math.hypot(pts[backIdx].x - pts[prevIdx].x, pts[backIdx].y - pts[prevIdx].y);
-      backIdx = prevIdx;
-      steps++;
-      if (accBack >= windowDist) break;
+    // Dual-window check: reject localized 1-2px wobbles whose macro chord turn is gentle
+    const macroRes = evalWindowedAngle(
+      pts,
+      i,
+      closed,
+      macroWindowDist,
+      Math.min(Math.max(3, Math.floor((n - 1) / 2)), minSteps + 2)
+    );
+    if (macroRes.valid && macroRes.angle < cornerRad * 0.58) {
+      continue;
     }
 
-    let accFwd = 0;
-    let fwdIdx = i;
-    steps = 0;
-    while (steps < n - 1) {
-      const nextIdx = closed ? (fwdIdx + 1) % n : fwdIdx + 1;
-      if (!closed && nextIdx >= n) break;
-      accFwd += Math.hypot(pts[nextIdx].x - pts[fwdIdx].x, pts[nextIdx].y - pts[fwdIdx].y);
-      fwdIdx = nextIdx;
-      steps++;
-      if (accFwd >= windowDist) break;
-    }
-
-    if (backIdx === i || fwdIdx === i) continue;
-    if (!closed && (accBack < windowDist * 0.75 || accFwd < windowDist * 0.75)) continue;
-    const vin = normVec(pts[i].x - pts[backIdx].x, pts[i].y - pts[backIdx].y);
-    const vout = normVec(pts[fwdIdx].x - pts[i].x, pts[fwdIdx].y - pts[i].y);
-    const dot = Math.max(-1, Math.min(1, vin.x * vout.x + vin.y * vout.y));
-    angles[i] = Math.acos(dot);
+    angles[i] = nearRes.angle;
   }
 
   const candidateCorners: { idx: number; angle: number }[] = [];
@@ -585,14 +647,13 @@ function detectCornerIndices(
     if (angles[i] < cornerRad) continue;
 
     let isPeak = true;
-    // Check backward & forward along the curve within spatial windowDist (not fixed index count)
     for (let dir = -1; dir <= 1 && isPeak; dir += 2) {
       let stepIdx = i;
       for (let s = 0; s < n - 1; s++) {
         const nb = closed ? (stepIdx + dir + n) % n : stepIdx + dir;
         if (nb < 0 || nb >= n || nb === i) break;
         const dist = Math.hypot(pts[nb].x - pts[i].x, pts[nb].y - pts[i].y);
-        if (dist > windowDist * 1.1) break;
+        if (dist > windowDist * 1.15) break;
         if (angles[nb] > angles[i] || (angles[nb] === angles[i] && nb < i)) {
           isPeak = false;
           break;
@@ -603,8 +664,8 @@ function detectCornerIndices(
     if (isPeak) candidateCorners.push({ idx: i, angle: angles[i] });
   }
 
-  // Greedy non-maximum suppression by Euclidean spacing so noisy bends yield at most 1 corner
-  const minSpacing = windowDist * 1.15;
+  // Greedy non-maximum suppression by Euclidean spacing
+  const minSpacing = windowDist * 1.2;
   const ranked = [...candidateCorners].sort((a, b) => b.angle - a.angle);
   const accepted: number[] = [];
   for (const cand of ranked) {
@@ -618,37 +679,209 @@ function detectCornerIndices(
   return accepted;
 }
 
+/**
+ * Attempts to approximate a smooth point sequence using an optimal circular-arc cubic
+ * when tangents turn monotonically by <= 135 degrees, and runs iterative smooth
+ * coalescing across adjacent Bezier segments to minimize node counts on smooth curves.
+ */
+function tryCircularArcCubic(
+  pts: Point2D[],
+  tHat1: Point2D,
+  tHat2: Point2D
+): CubicSeg | null {
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const dx = last.x - first.x;
+  const dy = last.y - first.y;
+  const chord = Math.hypot(dx, dy);
+  if (chord < 2) return null;
+
+  // Outward tangent at end is -tHat2
+  const endOutX = -tHat2.x;
+  const endOutY = -tHat2.y;
+  const dot = Math.max(-1, Math.min(1, tHat1.x * endOutX + tHat1.y * endOutY));
+  const theta = Math.acos(dot);
+  if (theta < 0.08 || theta > (135 * Math.PI) / 180) return null;
+
+  const sinHalf = Math.sin(theta * 0.5);
+  if (sinHalf < 1e-4) return null;
+  const radius = chord / (2 * sinHalf);
+  const handleLen = (4 / 3) * Math.tan(theta * 0.25) * radius;
+  if (!Number.isFinite(handleLen) || handleLen > chord * 0.85 || handleLen < 0.3) {
+    return null;
+  }
+
+  return {
+    p0: first,
+    p1: { x: first.x + tHat1.x * handleLen, y: first.y + tHat1.y * handleLen },
+    p2: { x: last.x + tHat2.x * handleLen, y: last.y + tHat2.y * handleLen },
+    p3: last,
+  };
+}
+
+/**
+ * Endpoint-pinned bounded Gaussian-Laplacian relaxation for smoothing 2-6px
+ * quantization plateaus along sweeping arcs while preserving junctions and preventing shrinkage.
+ */
+function relaxSpanInterior(
+  pts: Point2D[],
+  passes: number,
+  maxDrift: number
+): Point2D[] {
+  const n = pts.length;
+  if (n <= 3 || passes <= 0 || maxDrift <= 0) return pts;
+
+  const orig = pts;
+  let curr = pts.map((p) => ({ x: p.x, y: p.y }));
+  const maxDriftSq = maxDrift * maxDrift;
+
+  for (let pass = 0; pass < passes; pass++) {
+    const next = new Array<Point2D>(n);
+    next[0] = curr[0];
+    next[n - 1] = curr[n - 1];
+    for (let i = 1; i < n - 1; i++) {
+      let sx = 0.25 * curr[i - 1].x + 0.5 * curr[i].x + 0.25 * curr[i + 1].x;
+      let sy = 0.25 * curr[i - 1].y + 0.5 * curr[i].y + 0.25 * curr[i + 1].y;
+      const dx = sx - orig[i].x;
+      const dy = sy - orig[i].y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq > maxDriftSq) {
+        const s = maxDrift / Math.sqrt(dSq);
+        sx = orig[i].x + dx * s;
+        sy = orig[i].y + dy * s;
+      }
+      next[i] = { x: sx, y: sy };
+    }
+    curr = next;
+  }
+
+  return curr;
+}
+
+function tryCoalesceSegmentPair(
+  a: CubicSeg,
+  b: CubicSeg,
+  mergeTol: number
+): CubicSeg | null {
+  const inDir = normVec(a.p3.x - a.p2.x, a.p3.y - a.p2.y);
+  const outDir = normVec(b.p1.x - b.p0.x, b.p1.y - b.p0.y);
+  const joinDot = inDir.x * outDir.x + inDir.y * outDir.y;
+  if (joinDot < 0.85) return null;
+
+  const samples: Point2D[] = [];
+  for (let k = 0; k <= 6; k++) {
+    samples.push(evaluateCubicBezier(a.p0, a.p1, a.p2, a.p3, k / 6));
+  }
+  for (let k = 1; k <= 6; k++) {
+    samples.push(evaluateCubicBezier(b.p0, b.p1, b.p2, b.p3, k / 6));
+  }
+
+  const tHat1 =
+    Math.hypot(a.p1.x - a.p0.x, a.p1.y - a.p0.y) > 0.2
+      ? normVec(a.p1.x - a.p0.x, a.p1.y - a.p0.y)
+      : computeSpanTangentStart(samples);
+  const tHat2 =
+    Math.hypot(b.p2.x - b.p3.x, b.p2.y - b.p3.y) > 0.2
+      ? normVec(b.p2.x - b.p3.x, b.p2.y - b.p3.y)
+      : computeSpanTangentEnd(samples);
+
+  let u = chordLengthParams(samples);
+  let candidate = generateBezierSegment(samples, u, tHat1, tHat2);
+  let bestErr = computeMaxBezierError(samples, candidate, u).maxError;
+
+  for (let iter = 0; iter < 3 && bestErr > mergeTol; iter++) {
+    u = reparameterizeBezier(samples, candidate, u);
+    const nextCand = generateBezierSegment(samples, u, tHat1, tHat2);
+    const nextErr = computeMaxBezierError(samples, nextCand, u).maxError;
+    if (nextErr < bestErr) {
+      candidate = nextCand;
+      bestErr = nextErr;
+    }
+  }
+
+  const arcCand = tryCircularArcCubic(samples, tHat1, tHat2);
+  if (arcCand) {
+    const arcErr = computeMaxBezierError(samples, arcCand, chordLengthParams(samples)).maxError;
+    if (arcErr < bestErr) {
+      candidate = arcCand;
+      bestErr = arcErr;
+    }
+  }
+
+  return bestErr <= mergeTol ? candidate : null;
+}
+
+function coalesceSmoothBezierSegments(segs: CubicSeg[], errorTol: number): CubicSeg[] {
+  if (segs.length <= 1) return segs;
+  const out = [...segs];
+  const mergeTol = errorTol * 1.18;
+
+  for (let pass = 0; pass < 2; pass++) {
+    let i = 0;
+    while (i < out.length - 1) {
+      const merged = tryCoalesceSegmentPair(out[i], out[i + 1], mergeTol);
+      if (merged) {
+        out.splice(i, 2, merged);
+        if (i > 0) i--;
+      } else {
+        i++;
+      }
+    }
+  }
+
+  return out;
+}
+
 export interface CurveFitOptions {
   curveMode: 'auto' | 'smooth' | 'tight' | 'poly';
   smoothing: number;
   simplifyTolerance: number;
   cornerAngle: number;
+  scaleFactor?: number;
 }
 
 function resolveCurveParams(options: CurveFitOptions) {
-  const { curveMode, smoothing, simplifyTolerance, cornerAngle } = options;
+  const { curveMode, simplifyTolerance, cornerAngle } = options;
+  const scaleFactor = Math.max(1, options.scaleFactor ?? 1);
+  // Keep geometric tolerance & corner lookahead proportional to supersampling resolution
+  // without discrete smoothing step jumps so node count responds smoothly to simplifyTolerance.
+  const tolScale = Math.pow(scaleFactor, 0.85);
+  const tol = Math.max(0.25, simplifyTolerance);
+
   if (curveMode === 'smooth') {
+    const fitTolerance = Math.max(0.55, tol * 1.45) * tolScale;
     return {
-      chaikinIters: smoothing >= 35 ? 3 : smoothing >= 10 ? 2 : 1,
-      fitTolerance: Math.max(1.35, simplifyTolerance * 2.3),
-      effectiveCornerAngle: Math.max(cornerAngle + 34, 96),
-      windowDist: 5.8,
+      chaikinIters: 3,
+      fitTolerance,
+      relaxPasses: 6,
+      maxRelaxDrift: fitTolerance * 0.78,
+      effectiveCornerAngle: Math.min(145, cornerAngle + 14),
+      windowDist: 5.5 * scaleFactor,
+      scaleFactor,
     };
   }
   if (curveMode === 'tight') {
+    const fitTolerance = Math.max(0.28, tol * 0.72) * tolScale;
     return {
-      chaikinIters: smoothing >= 45 ? 2 : smoothing >= 15 ? 1 : 0,
-      fitTolerance: Math.max(0.45, simplifyTolerance * 0.78),
-      effectiveCornerAngle: Math.max(36, cornerAngle - 4),
-      windowDist: 3.5,
+      chaikinIters: 2,
+      fitTolerance,
+      relaxPasses: 2,
+      maxRelaxDrift: fitTolerance * 0.32,
+      effectiveCornerAngle: Math.max(25, cornerAngle - 5),
+      windowDist: 3.8 * scaleFactor,
+      scaleFactor,
     };
   }
-  // 'auto'
+  // 'auto' (Аналитика)
+  const fitTolerance = Math.max(0.4, tol * 1.05) * tolScale;
   return {
-    chaikinIters: smoothing >= 75 ? 3 : smoothing >= 30 ? 2 : smoothing >= 10 ? 1 : 0,
-    fitTolerance: Math.max(0.85, simplifyTolerance * 1.45),
-    effectiveCornerAngle: Math.max(52, cornerAngle + 10),
-    windowDist: 4.6,
+    chaikinIters: 2,
+    fitTolerance,
+    relaxPasses: 4,
+    maxRelaxDrift: fitTolerance * 0.55,
+    effectiveCornerAngle: cornerAngle,
+    windowDist: 4.6 * scaleFactor,
+    scaleFactor,
   };
 }
 
@@ -668,8 +901,8 @@ export interface OpenChainTangentHint {
 }
 
 /**
- * Fits true Cubic Bezier curves (Schneider's algorithm) to an open grid chain
- * with fixed junction endpoints. Produces minimal smooth nodes + sharp corner nodes.
+ * Fits true Cubic Bezier curves (Schneider's algorithm + circular arc recognition)
+ * to an open grid chain with fixed junction endpoints.
  */
 export function fitOpenChainToBezierAnchors(
   rawPts: Point2D[],
@@ -683,15 +916,23 @@ export function fitOpenChainToBezierAnchors(
   }
 
   if (options.curveMode === 'poly') {
+    const scale = Math.max(1, options.scaleFactor ?? 1);
     const compressed = compressCollinearPreserveCorners(rawPts, false);
-    const simp = rdpOpen(compressed, options.simplifyTolerance);
+    const simp = rdpOpen(compressed, options.simplifyTolerance * scale);
     return simp.map((p) =>
       roundAnchor({ x: p.x, y: p.y, handleIn: p, handleOut: p, type: 'corner' })
     );
   }
 
-  const { chaikinIters, fitTolerance, effectiveCornerAngle, windowDist } =
-    resolveCurveParams(options);
+  const {
+    chaikinIters,
+    fitTolerance,
+    relaxPasses,
+    maxRelaxDrift,
+    effectiveCornerAngle,
+    windowDist,
+    scaleFactor,
+  } = resolveCurveParams(options);
 
   const compressed = compressCollinearPreserveCorners(rawPts, false);
   const smoothed =
@@ -701,7 +942,8 @@ export function fitOpenChainToBezierAnchors(
     smoothed,
     false,
     effectiveCornerAngle,
-    windowDist
+    windowDist,
+    scaleFactor
   );
   const splitIndices = [0, ...detectedCorners, smoothed.length - 1];
 
@@ -709,23 +951,34 @@ export function fitOpenChainToBezierAnchors(
   for (let s = 0; s < splitIndices.length - 1; s++) {
     const startIdx = splitIndices[s];
     const endIdx = splitIndices[s + 1];
-    const span = smoothed.slice(startIdx, endIdx + 1);
-    if (span.length < 2) continue;
+    const rawSpan = smoothed.slice(startIdx, endIdx + 1);
+    if (rawSpan.length < 2) continue;
+
+    const span = relaxSpanInterior(rawSpan, relaxPasses, maxRelaxDrift);
 
     const isFirstSpan = s === 0;
     const isLastSpan = s === splitIndices.length - 2;
     const tHat1 =
       isFirstSpan && tangentHints?.startTangentHint
         ? normVec(tangentHints.startTangentHint.x, tangentHints.startTangentHint.y)
-        : computeSpanTangentStart(span);
+        : computeSpanTangentStart(span, scaleFactor);
     const tHat2 =
       isLastSpan && tangentHints?.endTangentHint
         ? normVec(tangentHints.endTangentHint.x, tangentHints.endTangentHint.y)
-        : computeSpanTangentEnd(span);
+        : computeSpanTangentEnd(span, scaleFactor);
     const hasExtHint =
       (isFirstSpan && Boolean(tangentHints?.startTangentHint)) ||
       (isLastSpan && Boolean(tangentHints?.endTangentHint));
-    const segs = fitCubicSubchainRecursive(span, tHat1, tHat2, fitTolerance, 0, hasExtHint);
+    const rawSegs = fitCubicSubchainRecursive(
+      span,
+      tHat1,
+      tHat2,
+      fitTolerance,
+      0,
+      hasExtHint,
+      scaleFactor
+    );
+    const segs = coalesceSmoothBezierSegments(rawSegs, fitTolerance);
 
     for (let k = 0; k < segs.length; k++) {
       const seg = segs[k];
@@ -756,7 +1009,8 @@ export function fitOpenChainToBezierAnchors(
 }
 
 /**
- * Fits true Cubic Bezier curves (Schneider's algorithm) to a closed polygon loop.
+ * Fits true Cubic Bezier curves (Schneider's algorithm + circular arc recognition)
+ * to a closed polygon loop.
  */
 export function fitClosedLoopToBezierAnchors(
   rawPts: Point2D[],
@@ -770,17 +1024,25 @@ export function fitClosedLoopToBezierAnchors(
   }
 
   if (options.curveMode === 'poly') {
+    const scale = Math.max(1, options.scaleFactor ?? 1);
     const compressed = alreadySmoothed
       ? rawPts
       : compressCollinearPreserveCorners(rawPts, true);
-    const simp = simplifyClosedPolygon(compressed, options.simplifyTolerance);
+    const simp = simplifyClosedPolygon(compressed, options.simplifyTolerance * scale);
     return simp.map((p) =>
       roundAnchor({ x: p.x, y: p.y, handleIn: p, handleOut: p, type: 'corner' })
     );
   }
 
-  const { chaikinIters, fitTolerance, effectiveCornerAngle, windowDist } =
-    resolveCurveParams(options);
+  const {
+    chaikinIters,
+    fitTolerance,
+    relaxPasses,
+    maxRelaxDrift,
+    effectiveCornerAngle,
+    windowDist,
+    scaleFactor,
+  } = resolveCurveParams(options);
 
   const compressed = alreadySmoothed
     ? rawPts
@@ -795,7 +1057,8 @@ export function fitClosedLoopToBezierAnchors(
     smoothed,
     true,
     effectiveCornerAngle,
-    windowDist
+    windowDist,
+    scaleFactor
   );
 
   let rotated: Point2D[];
@@ -826,35 +1089,39 @@ export function fitClosedLoopToBezierAnchors(
     const startIdx = splitIndices[s];
     const isLast = s === splitIndices.length - 1;
     const endIdx = isLast ? 0 : splitIndices[s + 1];
-    const span = isLast
+    const rawSpan = isLast
       ? rotated.slice(startIdx).concat([rotated[0]])
       : rotated.slice(startIdx, endIdx + 1);
-    if (span.length < 2) continue;
+    if (rawSpan.length < 2) continue;
+
+    const span = relaxSpanInterior(rawSpan, relaxPasses, maxRelaxDrift);
 
     const startSmooth =
       corners.length >= 2 ? false : corners.length === 1 ? s !== 0 : true;
     const endSmooth =
       corners.length >= 2 ? false : corners.length === 1 ? !isLast : true;
 
-    let tHat1: Point2D;
-    if (startSmooth) {
-      const prev = rotated[(startIdx - 1 + n) % n];
-      const next = rotated[(startIdx + 1) % n];
-      tHat1 = normVec(next.x - prev.x, next.y - prev.y);
-    } else {
-      tHat1 = computeSpanTangentStart(span);
-    }
+    const tHat1 = startSmooth
+      ? computeCenterTangent(rotated, startIdx, scaleFactor)
+      : computeSpanTangentStart(span, scaleFactor);
 
-    let tHat2: Point2D;
-    if (endSmooth) {
-      const prev = rotated[(endIdx - 1 + n) % n];
-      const next = rotated[(endIdx + 1) % n];
-      tHat2 = normVec(prev.x - next.x, prev.y - next.y);
-    } else {
-      tHat2 = computeSpanTangentEnd(span);
-    }
+    const endCenterT = endSmooth
+      ? computeCenterTangent(rotated, endIdx, scaleFactor)
+      : null;
+    const tHat2 = endCenterT
+      ? { x: -endCenterT.x, y: -endCenterT.y }
+      : computeSpanTangentEnd(span, scaleFactor);
 
-    const segs = fitCubicSubchainRecursive(span, tHat1, tHat2, fitTolerance);
+    const rawSegs = fitCubicSubchainRecursive(
+      span,
+      tHat1,
+      tHat2,
+      fitTolerance,
+      0,
+      false,
+      scaleFactor
+    );
+    const segs = coalesceSmoothBezierSegments(rawSegs, fitTolerance);
     for (let k = 0; k < segs.length; k++) {
       const seg = segs[k];
       if (anchors.length === 0) {
@@ -1225,6 +1492,7 @@ export function documentToSvgString(
       if (path.stroke && path.stroke !== 'none' && path.strokeWidth > 0) {
         attrs.push(`stroke="${escapeXmlAttr(path.stroke)}"`);
         attrs.push(`stroke-width="${round2(path.strokeWidth)}"`);
+        attrs.push(`stroke-linecap="round"`);
         attrs.push(`stroke-linejoin="round"`);
       }
       if (path.opacity < 1) {

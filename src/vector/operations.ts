@@ -142,6 +142,56 @@ export function mergeLayerWithBelow(
   return { ...doc, layers: next };
 }
 
+export function mergeLayersIntoTarget(
+  doc: VectorDocument,
+  targetLayerId: string,
+  sourceLayerIds: string[]
+): VectorDocument {
+  const sourceSet = new Set(sourceLayerIds.filter((id) => id !== targetLayerId));
+  if (sourceSet.size === 0) return doc;
+
+  const targetLayer = doc.layers.find((l) => l.id === targetLayerId);
+  if (!targetLayer) return doc;
+
+  const targetColor = targetLayer.color.toUpperCase();
+  const recoloredPaths: VectorPath[] = [];
+
+  for (const layer of doc.layers) {
+    if (layer.id === targetLayerId) {
+      recoloredPaths.push(...layer.paths);
+    } else if (sourceSet.has(layer.id)) {
+      const oldColor = layer.color.toUpperCase();
+      for (const p of layer.paths) {
+        const nextFill = p.fill !== 'none' ? targetLayer.color : 'none';
+        const nextStroke =
+          p.stroke !== 'none' && p.stroke.toUpperCase() === oldColor
+            ? targetLayer.color
+            : p.stroke;
+        recoloredPaths.push({
+          ...p,
+          fill: nextFill,
+          stroke: nextStroke,
+        });
+      }
+    }
+  }
+
+  return {
+    ...doc,
+    layers: doc.layers
+      .filter((l) => !sourceSet.has(l.id))
+      .map((l) =>
+        l.id === targetLayerId
+          ? {
+              ...l,
+              name: `${l.name.split(' (')[0]} (${targetColor})`,
+              paths: recoloredPaths,
+            }
+          : l
+      ),
+  };
+}
+
 export function updatePathStyle(
   doc: VectorDocument,
   layerId: string,

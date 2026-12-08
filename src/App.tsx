@@ -21,6 +21,7 @@ import {
   deleteLayer,
   deletePath,
   insertAnchorOnPathAtPoint,
+  mergeLayersIntoTarget,
   mergeLayerWithBelow,
   moveAnchorNode,
   moveLayerOrder,
@@ -39,8 +40,14 @@ import {
   TRACE_PRESETS,
 } from './vector/presets';
 import {
+  preprocessRasterForTracing,
+  type PreprocessedRaster,
+} from './vector/preprocess';
+import {
+  computeLuminance,
   estimateOptimalColorCount,
   hexToRgb,
+  isImageNearMonochrome,
   perceptualColorDistSq,
   quantizeImageData,
   rgbToHex,
@@ -78,6 +85,11 @@ const TEXT_INPUT_TYPES = new Set([
   'tel',
 ]);
 
+interface PreprocessCache {
+  key: string;
+  prep: PreprocessedRaster;
+}
+
 interface QuantizeCache {
   key: string;
   result: QuantizedResult;
@@ -110,6 +122,7 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState(false);
 
   const objectUrlRef = useRef<string | null>(null);
+  const preprocessCacheRef = useRef<PreprocessCache | null>(null);
   const quantizeCacheRef = useRef<QuantizeCache | null>(null);
   const suppressNextAutoTraceRef = useRef(false);
 
@@ -148,11 +161,36 @@ export default function App() {
               ? traceOpts.customPalette
               : null;
 
+          const ssFactor = traceOpts.supersampleFactor ?? 2;
+          const useBilateral =
+            (traceOpts.bilateralFilter ?? true) && (traceOpts.bilateralStrength ?? 55) > 0;
+          const bilateralStr = traceOpts.bilateralStrength ?? 55;
+          const grayscaleMode = traceOpts.grayscaleMode ?? false;
+          const prepKey = `${image.srcUrl}|${ssFactor}|${useBilateral}|${bilateralStr}`;
+
+          let prep: PreprocessedRaster;
+          if (preprocessCacheRef.current?.key === prepKey) {
+            prep = preprocessCacheRef.current.prep;
+          } else {
+            prep = preprocessRasterForTracing(
+              image.rgba,
+              image.traceWidth,
+              image.traceHeight,
+              {
+                bilateralFilter: useBilateral,
+                bilateralStrength: bilateralStr,
+                supersampleFactor: ssFactor,
+              }
+            );
+            preprocessCacheRef.current = { key: prepKey, prep };
+          }
+
           const detected = estimateOptimalColorCount(
-            image.rgba,
-            image.traceWidth,
-            image.traceHeight,
-            globalSens
+            prep.rgba,
+            prep.width,
+            prep.height,
+            globalSens,
+            grayscaleMode
           );
           setDetectedColorCount(detected);
           const effectiveColors = customPal
@@ -164,20 +202,21 @@ export default function App() {
           const customKey = customPal
             ? customPal.map((c) => `${c.hex}:${c.sensitivity}`).join(',')
             : 'auto';
-          const cacheKey = `${image.srcUrl}|${effectiveColors}|${traceOpts.ignoreBackground}|${traceOpts.despeckle}|${globalSens}|${customKey}`;
+          const cacheKey = `${prepKey}|${effectiveColors}|${traceOpts.ignoreBackground}|${traceOpts.despeckle}|${globalSens}|${grayscaleMode}|${customKey}`;
           let quantized: QuantizedResult;
           if (quantizeCacheRef.current?.key === cacheKey) {
             quantized = quantizeCacheRef.current.result;
           } else {
             quantized = quantizeImageData(
-              image.rgba,
-              image.traceWidth,
-              image.traceHeight,
+              prep.rgba,
+              prep.width,
+              prep.height,
               effectiveColors,
               {
                 ignoreBackground: traceOpts.ignoreBackground,
                 despeckle: traceOpts.despeckle,
                 globalColorSensitivity: globalSens,
+                grayscaleMode,
                 customPalette: customPal,
               }
             );
@@ -204,7 +243,8 @@ export default function App() {
             image.naturalWidth,
             image.naturalHeight,
             traceOpts,
-            image.name
+            image.name,
+            prep.scaleFactor
           );
 
           dispatchHistory({
@@ -243,19 +283,25 @@ export default function App() {
           ...DEFAULT_TRACE_SETTINGS,
           ...sample.defaultSettings,
         };
+        const isMono =
+          sample.defaultSettings.grayscaleMode ??
+          isImageNearMonochrome(loaded.rgba, loaded.traceWidth, loaded.traceHeight);
         const autoCount = estimateOptimalColorCount(
           loaded.rgba,
           loaded.traceWidth,
           loaded.traceHeight,
-          mergedDefaults.globalColorSensitivity
+          mergedDefaults.globalColorSensitivity,
+          isMono
         );
         const nextSettings: TraceSettings = {
           ...mergedDefaults,
+          grayscaleMode: isMono,
           autoColorCount: true,
           customPalette: null,
           colorCount: autoCount,
         };
         suppressNextAutoTraceRef.current = true;
+        preprocessCacheRef.current = null;
         quantizeCacheRef.current = null;
         setSettings(nextSettings);
         setDetectedColorCount(autoCount);
@@ -286,19 +332,27 @@ export default function App() {
         }
         const loaded = await loadRasterFromFile(file, settings.maxTraceDimension);
         objectUrlRef.current = loaded.srcUrl;
+        const isMono = isImageNearMonochrome(
+          loaded.rgba,
+          loaded.traceWidth,
+          loaded.traceHeight
+        );
         const autoCount = estimateOptimalColorCount(
           loaded.rgba,
           loaded.traceWidth,
           loaded.traceHeight,
-          settings.globalColorSensitivity
+          settings.globalColorSensitivity,
+          isMono
         );
         const nextSettings: TraceSettings = {
           ...settings,
+          grayscaleMode: isMono,
           autoColorCount: true,
           customPalette: null,
           colorCount: autoCount,
         };
         suppressNextAutoTraceRef.current = true;
+        preprocessCacheRef.current = null;
         quantizeCacheRef.current = null;
         setSettings(nextSettings);
         setDetectedColorCount(autoCount);
@@ -435,7 +489,8 @@ export default function App() {
       raster.rgba,
       raster.traceWidth,
       raster.traceHeight,
-      settings.globalColorSensitivity
+      settings.globalColorSensitivity,
+      settings.grayscaleMode
     );
     setDetectedColorCount(autoCount);
     const nextSettings: TraceSettings = {
@@ -518,7 +573,8 @@ export default function App() {
       raster.rgba,
       raster.traceWidth,
       raster.traceHeight,
-      settings.globalColorSensitivity
+      settings.globalColorSensitivity,
+      settings.grayscaleMode
     );
     const nextSettings: TraceSettings = {
       ...settings,
@@ -553,10 +609,23 @@ export default function App() {
       )
     );
     const off = (ry * raster.traceWidth + rx) * 4;
-    const sampledHex =
-      raster.rgba[off + 3] >= 64
-        ? rgbToHex(raster.rgba[off], raster.rgba[off + 1], raster.rgba[off + 2])
-        : null;
+    let sampledHex: string | null = null;
+    if (raster.rgba[off + 3] >= 64) {
+      if (settings.grayscaleMode) {
+        const lum = computeLuminance(
+          raster.rgba[off],
+          raster.rgba[off + 1],
+          raster.rgba[off + 2]
+        );
+        sampledHex = rgbToHex(lum, lum, lum);
+      } else {
+        sampledHex = rgbToHex(
+          raster.rgba[off],
+          raster.rgba[off + 1],
+          raster.rgba[off + 2]
+        );
+      }
+    }
 
     const base =
       settings.customPalette && settings.customPalette.length > 0
@@ -739,6 +808,12 @@ export default function App() {
           onMergeLayerDown={(layerId) =>
             commitDocChange((d) => mergeLayerWithBelow(d, layerId))
           }
+          onMergeLayers={(targetLayerId, sourceLayerIds) => {
+            commitDocChange((d) =>
+              mergeLayersIntoTarget(d, targetLayerId, sourceLayerIds)
+            );
+            setSelection((s) => ({ ...s, layerId: targetLayerId, pathId: null }));
+          }}
           onDeleteLayer={(layerId) => {
             commitDocChange((d) => deleteLayer(d, layerId));
             if (selection.layerId === layerId) setSelection(EMPTY_SELECTION);
